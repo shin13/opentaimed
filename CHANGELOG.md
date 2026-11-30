@@ -38,6 +38,11 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - `check_insert_updates` now ends its range at today's Taiwan date, which is
   how TFDA dates inserts. Before, it used the UTC date, so between 00:00 and
   08:00 Taiwan time it skipped the current day.
+- The Docker build now copies only what it needs: `pyproject.toml`, `uv.lock`,
+  `README.md`, and `src/`. Before, it copied the whole project folder, including
+  local files the image never used. Rebuild with
+  `docker compose build && docker compose up -d`, then remove the old image with
+  `docker image prune`. `DEPLOYMENT.md` has a check for the result.
 
 ## [0.9.0] — 2026-10-13
 
