@@ -22,6 +22,11 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 ### Fixed
 - The server now reports its own version in `serverInfo`. Before, it reported
   the fastmcp version.
+- The Docker build now copies only what it needs: `pyproject.toml`, `uv.lock`,
+  `README.md`, and `src/`. Before, it copied the whole project folder, including
+  local files the image never used. Rebuild with
+  `docker compose build && docker compose up -d`, then remove the old image with
+  `docker image prune`. `DEPLOYMENT.md` has a check for the result.
 
 ## [0.9.0] — 2026-10-13
 

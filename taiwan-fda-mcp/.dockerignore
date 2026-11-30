@@ -1,9 +1,20 @@
 # path: .dockerignore
-.venv
-.git
-__pycache__
-*.pyc
-tests
-.env
-.ruff_cache
-.pytest_cache
+# brief: Allow-list for the Docker build context. Everything is excluded unless named below.
+
+# Deny by default. The Dockerfile runs `COPY . .`, so any file left in the build
+# context ends up in the app image. On the deploy host that includes `certs/`
+# (the TLS key Caddy mounts), `.env`, and local caches. ADR-0010 keeps the key
+# out of the process that parses vendor text. Add a path here only if the build
+# needs it. tests/unit/test_packaging.py guards this list.
+*
+
+# What `uv sync` needs to build and install the package.
+!pyproject.toml
+!uv.lock
+!README.md
+!src/
+
+# Never ship bytecode or macOS folder files, even from inside an allowed directory.
+**/__pycache__
+**/*.pyc
+**/.DS_Store
