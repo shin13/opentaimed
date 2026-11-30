@@ -75,10 +75,17 @@ The server trusts the CA list bundled with Python's `certifi` package. It does
 to the OS is not enough.
 
 If your proxy re-signs HTTPS traffic, mount a PEM bundle that holds the public
-roots **and** the hospital CA, and point to it in `.env`:
+roots **and** the hospital CA into the `mcp` service, and point to it in `.env`.
+Mount only the bundle file. Do not mount `./certs`: it holds Caddy's private
+key, which must stay out of the `mcp` container.
+
+```yaml
+# docker-compose.yml, under services.mcp.volumes
+- ./ca-bundle.pem:/etc/ssl/hospital/ca-bundle.pem:ro
+```
 
 ```bash
-SSL_CERT_FILE=/certs/ca-bundle.pem
+SSL_CERT_FILE=/etc/ssl/hospital/ca-bundle.pem
 ```
 
 The symptom without this is an SSL certificate-verify error on every upstream
@@ -120,6 +127,18 @@ file does nothing until the image is rebuilt:
 ```bash
 docker compose build --pull && docker compose up -d
 ```
+
+The build copies only what `.dockerignore` allows: `pyproject.toml`, `uv.lock`,
+`README.md`, and `src/`. A new file the image needs must be added there. After a
+rebuild, check that nothing else got in. It must list exactly `.venv`,
+`README.md`, `pyproject.toml`, `src`, and `uv.lock`:
+
+```bash
+docker compose exec mcp ls -A /app
+```
+
+Old images stay on the host after a rebuild. Remove them with
+`docker image prune`.
 
 Why this matters for certificates. The app trusts Python's `certifi` list, and
 the container's system store is separate. On 2026-10-26 the old unpinned base
