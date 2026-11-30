@@ -108,6 +108,12 @@ express this; a separate `refresh_failed` flag would be redundant and is
   blocks up to `DATASET37_REFRESH_TIMEOUT_SECONDS` (15 s) before falling back to
   stale. A foreground caller that arrives while a background retry holds the lock
   can likewise wait up to 15 s — the same bound, no new risk.
+  *Amended 2026-11-30 (#172):* until then the 15 s was only the httpx timeout,
+  which limits each read, so a slow download had no bound at all. It is now
+  also a total `asyncio.timeout` around the download. The bound is per refresh
+  attempt, not per call. Callers that queue on the lock behind a failing
+  refresh each make their own attempt, so the Nth queued caller can wait about
+  N x 15 s. That queueing is tracked in #179.
 - The true-first-run blocking timeout tightens from `fetch_dataset37`'s 60 s
   default to 15 s. Accepted (normal first run is <1 s); operators on a slow /
   proxied link (e.g. 院內 network behind a WAF) can raise
@@ -128,7 +134,9 @@ express this; a separate `refresh_failed` flag would be redundant and is
 - Two concurrent stale calls trigger **exactly one** download (lock + re-check).
 - True first run with no disk cache and a failing network **raises**
   `DATASET_FETCH_FAILED` (does not serve empty).
-- `DATASET37_REFRESH_TIMEOUT_SECONDS` bounds the blocking wait.
+- `DATASET37_REFRESH_TIMEOUT_SECONDS` bounds the blocking wait. Since #172 a
+  unit test checks this with a request that never answers
+  (`tests/unit/test_fetch_deadlines.py`).
 - Revisit if: TFDA adds conditional-GET headers (cheap revalidation would change
   the calculus again), a push/notify feed appears, or measured download time
   rises by an order of magnitude (re-evaluate the blocking default vs. SWR).

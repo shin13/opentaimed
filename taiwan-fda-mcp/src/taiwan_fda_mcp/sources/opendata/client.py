@@ -19,20 +19,25 @@ _logger = logging.getLogger(__name__)
 _DATASET37_PATH = "/data/opendata/export/37/json"
 _DATASET42_PATH = "/data/opendata/export/42/json"
 
+# Separate connect timeout. Reads use the caller's `timeout`.
+_CONNECT_TIMEOUT_SECONDS = 10.0
+
 
 async def fetch_dataset37(
     base_url: str,
     timeout: float = 60.0,  # noqa: ASYNC109
     rate_limit_interval: float = 0.0,
+    deadline: float | None = None,
 ) -> list[DrugLicense]:
     """Download, unzip, and parse the Dataset 37 export.
 
     Args:
         base_url: e.g. 'https://data.fda.gov.tw'
-        timeout: per-request timeout in seconds.
+        timeout: per-read timeout in seconds, not a total limit.
         rate_limit_interval: seconds to sleep AFTER the request — a good-citizen
             throttle so background refreshes never hammer the government endpoint.
             0 disables it (the default, for tests).
+        deadline: total seconds for the download. None means no total limit.
 
     Returns:
         List of DrugLicense.
@@ -43,8 +48,15 @@ async def fetch_dataset37(
     url = f"{base_url.rstrip('/')}{_DATASET37_PATH}"
     _logger.info("dataset37.fetch.start", extra={"url": url})
 
+    budget = asyncio.timeout(deadline)
     try:
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+        async with (
+            budget,
+            httpx.AsyncClient(
+                timeout=httpx.Timeout(timeout, connect=min(timeout, _CONNECT_TIMEOUT_SECONDS)),
+                follow_redirects=True,
+            ) as client,
+        ):
             response = await client.get(url)
             response.raise_for_status()
             zip_bytes = response.content
@@ -52,6 +64,13 @@ async def fetch_dataset37(
         raise DatasetFetchError(
             RCode.DATASET_FETCH_FAILED,
             f"Failed to download Dataset 37: {exc}",
+        ) from exc
+    except TimeoutError as exc:
+        if not budget.expired():
+            raise  # not ours: only our own deadline is converted here
+        raise DatasetFetchError(
+            RCode.DATASET_FETCH_FAILED,
+            f"Dataset 37 download did not finish within the {deadline} s deadline",
         ) from exc
     finally:
         if rate_limit_interval > 0:
@@ -97,7 +116,7 @@ async def fetch_dataset42(
 
     Args:
         base_url: e.g. 'https://data.fda.gov.tw'
-        timeout: per-request timeout in seconds.
+        timeout: per-read timeout in seconds, not a total limit.
         rate_limit_interval: seconds to sleep AFTER the request (good-citizen
             throttle). 0 disables it (the default, for tests).
 
