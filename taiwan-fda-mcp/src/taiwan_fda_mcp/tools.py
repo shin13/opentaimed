@@ -300,8 +300,9 @@ async def _blocking_refresh(settings: Settings) -> bool:
             rate_limit_interval=settings.FDA_RATE_LIMIT_INTERVAL_SECONDS,
             deadline=settings.DATASET37_REFRESH_TIMEOUT_SECONDS,
         )
-    except DatasetFetchError:
-        _logger.warning("dataset37.blocking_refresh.failed")  # keep stale; caller decides fallback
+    except DatasetFetchError as exc:
+        # Keep stale. The caller decides the fallback.
+        _logger.warning("dataset37.blocking_refresh.failed", extra={"error": exc.message})
         return False
     write_to_cache(rows, settings.DATASET37_CACHE_DIR)
     _LICENSES_CACHE, _LICENSES_LOADED_AT = rows, time.time()

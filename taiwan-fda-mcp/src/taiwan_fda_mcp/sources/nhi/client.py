@@ -67,8 +67,8 @@ async def probe_metadata(
     stale, so every subsequent query re-probes. Worst-case blocking per query
     while the host is unreachable is `timeout * (max_retries + 1)` plus backoff
     — 10.5 s at the 5 s default and one retry, and it queues. This worst case is
-    enforced as the total deadline (#172). The live smoke test overrides this (3 attempts, wider backoff): CI can afford the wait and
-    no query is behind it.
+    enforced as the total deadline (#172). The live smoke test allows 3 attempts
+    and a wider backoff, because no query waits behind it.
 
     Args:
         base_url: e.g. 'https://info.nhi.gov.tw'.
@@ -88,7 +88,8 @@ async def probe_metadata(
     """
     url = f"{base_url.rstrip('/')}{NHI_METADATA_PATH}"
     _logger.info("nhi.probe.start", extra={"url": url})
-    deadline = _probe_worst_case(timeout, max_retries, retry_backoff) if deadline is None else deadline
+    worst_case = _probe_worst_case(timeout, max_retries, retry_backoff)
+    deadline = worst_case if deadline is None else deadline
     attempt = 0
     budget = asyncio.timeout(deadline)
     try:
@@ -137,8 +138,8 @@ async def probe_metadata(
         raise DatasetFetchError(
             RCode.DATASET_FETCH_FAILED,
             f"NHI metadata probe did not finish within the {deadline:.3g} s deadline "
-            f"(attempt {attempt + 1}) — upstream availability, not schema drift; "
-            "confirm the host by hand",
+            f"(attempt {attempt + 1}). The host is slow or not answering. This is not "
+            "schema drift. Check the host by hand.",
             detail={"url": url, "attempts": attempt + 1, "deadline": deadline},
         ) from exc
     finally:

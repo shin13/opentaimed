@@ -31,8 +31,8 @@ class Settings(BaseSettings):
     INSERT_THROTTLE_MIN_INTERVAL_SECONDS: float = 0.5
 
     # Total time limits for one GetDrugDoc call, retries included (#172).
-    # One insert is under 1 MB.
-    INSERT_FETCH_DEADLINE_SECONDS: float = Field(default=60.0, gt=0)
+    # Most inserts are under 1 MB, but one with scanned pages reached 32 MB.
+    INSERT_FETCH_DEADLINE_SECONDS: float = Field(default=120.0, gt=0)
     # One day of check_insert_updates is 20-70 MB.
     INSERT_UPDATES_REQUEST_DEADLINE_SECONDS: float = Field(default=300.0, gt=0)
 

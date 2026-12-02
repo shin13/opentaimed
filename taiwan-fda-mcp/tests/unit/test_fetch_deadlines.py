@@ -18,7 +18,7 @@ import respx
 
 import taiwan_fda_mcp.tools as _tools_mod
 from taiwan_fda_mcp.config import Settings
-from taiwan_fda_mcp.exceptions import DatasetFetchError, InsertFetchError
+from taiwan_fda_mcp.exceptions import DatasetFetchError, InsertFetchError, RCode
 from taiwan_fda_mcp.sources.insert.client import fetch_drug_insert_bytes
 from taiwan_fda_mcp.sources.nhi.client import NHI_METADATA_PATH, probe_metadata
 from taiwan_fda_mcp.sources.opendata.client import fetch_dataset37
@@ -90,10 +90,11 @@ async def test_insert_fetch_stops_at_deadline():
     async with respx.mock(base_url=FDA_INSERT, assert_all_called=False) as router:
         router.get(INSERT_PATH).mock(side_effect=_hang)
         start = time.monotonic()
-        with pytest.raises(InsertFetchError, match="deadline"):
+        with pytest.raises(InsertFetchError, match=r"deadline \(1 of 3 attempts") as exc:
             await fetch_drug_insert_bytes(
                 base_url=FDA_INSERT, license_code="02021571", rate_limit_interval=0.0, deadline=SHORT
             )
+    assert exc.value.code is RCode.INSERT_FETCH_FAILED
     _assert_ended_at(start, SHORT)
 
 
@@ -131,8 +132,9 @@ async def test_dataset37_fetch_stops_at_deadline():
     async with respx.mock(base_url=FDA_OPENDATA, assert_all_called=False) as router:
         router.get("/data/opendata/export/37/json").mock(side_effect=_hang)
         start = time.monotonic()
-        with pytest.raises(DatasetFetchError, match="deadline"):
+        with pytest.raises(DatasetFetchError, match="deadline") as exc:
             await fetch_dataset37(FDA_OPENDATA, deadline=SHORT)
+    assert exc.value.code is RCode.DATASET_FETCH_FAILED
     _assert_ended_at(start, SHORT)
 
 
@@ -142,10 +144,48 @@ async def test_nhi_probe_is_bounded_by_its_timeout_and_retries():
     async with respx.mock(base_url=NHI, assert_all_called=False) as router:
         router.get(NHI_METADATA_PATH).mock(side_effect=_hang)
         start = time.monotonic()
-        with pytest.raises(DatasetFetchError, match="deadline"):
+        with pytest.raises(DatasetFetchError, match="deadline") as exc:
             await probe_metadata(NHI, timeout=0.15, max_retries=1, retry_backoff=0.1)
+    # Not DATASET_EMPTY or a parse error: those point the operator at the wrong fix.
+    assert exc.value.code is RCode.DATASET_FETCH_FAILED
     # 2 attempts x timeout + one backoff.
     _assert_ended_at(start, 0.15 * 2 + 0.1)
+
+
+async def _raise_timeout(request: httpx.Request) -> httpx.Response:
+    """A TimeoutError that is not ours, e.g. `socket.timeout`."""
+    raise TimeoutError("not ours")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("base", "path", "fetch"),
+    [
+        (
+            FDA_INSERT,
+            INSERT_PATH,
+            lambda: fetch_drug_insert_bytes(
+                base_url=FDA_INSERT,
+                license_code="02021571",
+                rate_limit_interval=0.0,
+                deadline=LARGE,
+            ),
+        ),
+        (
+            FDA_OPENDATA,
+            "/data/opendata/export/37/json",
+            lambda: fetch_dataset37(FDA_OPENDATA, deadline=LARGE),
+        ),
+        (NHI, NHI_METADATA_PATH, lambda: probe_metadata(NHI, deadline=LARGE)),
+    ],
+    ids=["insert", "dataset37", "nhi_probe"],
+)
+async def test_other_timeout_is_not_reported_as_our_deadline(base, path, fetch):
+    """Only our own deadline becomes a 'deadline' error. Other TimeoutErrors pass through."""
+    async with respx.mock(base_url=base) as router:
+        router.get(path).mock(side_effect=_raise_timeout)
+        with pytest.raises(TimeoutError, match="not ours"):
+            await fetch()
 
 
 # --- tools wiring: the Settings knobs must reach the clients ----------------
@@ -161,6 +201,7 @@ async def test_get_package_insert_returns_error_at_deadline(seeded_settings):
             settings=_with(seeded_settings, "INSERT_FETCH_DEADLINE_SECONDS"),
         )
     assert resp.error is not None
+    assert resp.error.code == "INSERT_FETCH_FAILED"  # not INSERT_NOT_FOUND
     assert "deadline" in resp.error.message
     _assert_ended_at(start, SHORT)
 
@@ -176,6 +217,7 @@ async def test_check_insert_updates_reports_a_hung_request(seeded_settings):
             settings=_with(seeded_settings, "INSERT_UPDATES_REQUEST_DEADLINE_SECONDS"),
         )
     assert resp.batch_errors, "a hung request must surface in batch_errors"
+    assert resp.batch_errors[0].code == "INSERT_FETCH_FAILED"
     assert "deadline" in resp.batch_errors[0].message
     _assert_ended_at(start, SHORT)
 

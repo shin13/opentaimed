@@ -34,11 +34,14 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - Package-insert, Dataset 37, and NHI-probe fetches now have a total time
   limit. httpx's timeout only limits each read, so a slow upstream could keep
   one request running for many minutes. A package-insert fetch now stops after
-  60 s (`INSERT_FETCH_DEADLINE_SECONDS`), and each `check_insert_updates`
-  request after 300 s (`INSERT_UPDATES_REQUEST_DEADLINE_SECONDS`). One
-  Dataset 37 refresh attempt keeps to `DATASET37_REFRESH_TIMEOUT_SECONDS`. The
-  NHI metadata probe keeps to its documented worst case. The Dataset 42 and
-  NHI payload downloads still have only the per-read timeout.
+  120 s (`INSERT_FETCH_DEADLINE_SECONDS`). Each day's request in
+  `check_insert_updates` stops after 300 s
+  (`INSERT_UPDATES_REQUEST_DEADLINE_SECONDS`). The whole tool call still has no
+  total limit. One Dataset 37 refresh attempt keeps to
+  `DATASET37_REFRESH_TIMEOUT_SECONDS`. The NHI metadata probe keeps to its
+  documented worst case. The Dataset 42 and NHI payload downloads still have
+  only the per-read timeout. The insert and Dataset 37 fetches now also give up
+  connecting after 10 s.
 - The server now reports its own version in `serverInfo`. Before, it reported
   the fastmcp version.
 - `check_insert_updates` no longer keeps every parsed insert in memory until

@@ -85,7 +85,7 @@ def test_dataset37_refresh_timeout_default_and_validation():
 
 @pytest.mark.parametrize(
     ("name", "default"),
-    [("INSERT_FETCH_DEADLINE_SECONDS", 60.0), ("INSERT_UPDATES_REQUEST_DEADLINE_SECONDS", 300.0)],
+    [("INSERT_FETCH_DEADLINE_SECONDS", 120.0), ("INSERT_UPDATES_REQUEST_DEADLINE_SECONDS", 300.0)],
 )
 def test_insert_deadline_defaults_and_validation(name: str, default: float):
     """Total insert-fetch deadlines (#172): fixed defaults, and each must be > 0."""

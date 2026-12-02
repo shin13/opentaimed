@@ -114,6 +114,16 @@ slow or proxied link, raise the healthcheck `start_period` in
 `docker-compose.yml` from 180 s toward 600 s. Keep the `fda-cache` volume so
 later restarts skip the download.
 
+Some downloads have a total time limit. On a slow link, a download that needs
+longer fails every time, and the log line says which limit it hit. Raise these
+in `.env`:
+
+| Setting | Default | Covers |
+|---|---|---|
+| `DATASET37_REFRESH_TIMEOUT_SECONDS` | 15 | Dataset 37 (about 4.5 MB) |
+| `INSERT_FETCH_DEADLINE_SECONDS` | 120 | one 仿單 (up to 32 MB) |
+| `INSERT_UPDATES_REQUEST_DEADLINE_SECONDS` | 300 | one day of `check_insert_updates` (20–70 MB) |
+
 ## Rebuilding the image
 
 Both images are pinned by version and digest: the `mcp` base image in

@@ -172,7 +172,8 @@ async def fetch_drug_insert_bytes(
         raise InsertFetchError(
             RCode.INSERT_FETCH_FAILED,
             f"GetDrugDoc did not finish within the {deadline} s deadline "
-            f"({attempts} of {max_retries + 1} attempts sent)",
+            f"({attempts} of {max_retries + 1} attempts sent). TFDA is slow or not "
+            "answering. Try again later.",
             detail={"params": params, "attempts": attempts, "deadline": deadline},
         ) from exc
     finally:
