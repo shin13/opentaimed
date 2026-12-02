@@ -83,11 +83,11 @@ class NhiItemStore:
                 rate_limit_interval=settings.FDA_RATE_LIMIT_INTERVAL_SECONDS,
             )
             modified, resource_modified = probed.modified, probed.resource_modified
-        except DatasetFetchError:
+        except DatasetFetchError as exc:
             # A probe failure must not fail a cold start — the payload is what
             # the caller needs. Empty timestamps cost one extra download on the
             # next cycle, which beats refusing to serve at all.
-            _logger.warning("nhi.cold_load.probe_failed")
+            _logger.warning("nhi.cold_load.probe_failed", extra={"error": exc.message})
             modified, resource_modified = "", ""
 
         rows, digest, size = await fetch_drug_items(
@@ -106,8 +106,8 @@ class NhiItemStore:
                 timeout=settings.NHI_PROBE_TIMEOUT_SECONDS,
                 rate_limit_interval=settings.FDA_RATE_LIMIT_INTERVAL_SECONDS,
             )
-        except DatasetFetchError:
-            _logger.warning("nhi.probe.failed")
+        except DatasetFetchError as exc:
+            _logger.warning("nhi.probe.failed", extra={"error": exc.message})
             self._trigger_background_refresh(settings)
             return  # keep the stale memo; is_stale stays true
 

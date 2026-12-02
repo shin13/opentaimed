@@ -298,9 +298,11 @@ async def _blocking_refresh(settings: Settings) -> bool:
             settings.FDA_OPENDATA_BASE_URL,
             timeout=settings.DATASET37_REFRESH_TIMEOUT_SECONDS,
             rate_limit_interval=settings.FDA_RATE_LIMIT_INTERVAL_SECONDS,
+            deadline=settings.DATASET37_REFRESH_TIMEOUT_SECONDS,
         )
-    except DatasetFetchError:
-        _logger.warning("dataset37.blocking_refresh.failed")  # keep stale; caller decides fallback
+    except DatasetFetchError as exc:
+        # Keep stale. The caller decides the fallback.
+        _logger.warning("dataset37.blocking_refresh.failed", extra={"error": exc.message})
         return False
     write_to_cache(rows, settings.DATASET37_CACHE_DIR)
     _LICENSES_CACHE, _LICENSES_LOADED_AT = rows, time.time()
@@ -720,6 +722,7 @@ async def get_package_insert(
             license_code=code,
             rate_limit_interval=s.FDA_RATE_LIMIT_INTERVAL_SECONDS,
             throttle=_armed_insert_throttle(s),
+            deadline=s.INSERT_FETCH_DEADLINE_SECONDS,
         )
 
     try:
@@ -930,6 +933,7 @@ async def check_insert_updates(
                 enddate=window_end.strftime("%Y/%m/%d"),
                 rate_limit_interval=s.FDA_RATE_LIMIT_INTERVAL_SECONDS,
                 throttle=_armed_insert_throttle(s),
+                deadline=s.INSERT_UPDATES_REQUEST_DEADLINE_SECONDS,
             )
         except (InsertFetchError, InsertParseError) as exc:
             _logger.warning(

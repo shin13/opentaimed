@@ -27,12 +27,19 @@ NHI_DOWNLOAD_PATH = f"/api/iode0000s01/Dataset?rId={NHI_RESOURCE_ID}"
 _DOWNLOAD_TIMEOUT_SECONDS = 600.0
 
 
+def _probe_worst_case(timeout: float, max_retries: int, retry_backoff: float) -> float:
+    """Return the probe's documented worst case: every attempt times out, plus backoff."""
+    return timeout * (max_retries + 1) + sum(retry_backoff * 2**i for i in range(max_retries))
+
+
 async def probe_metadata(
     base_url: str,
     timeout: float = 5.0,  # noqa: ASYNC109
     rate_limit_interval: float = 0.0,
     max_retries: int = 1,
     retry_backoff: float = 0.5,
+    *,
+    deadline: float | None = None,
 ) -> NhiMetadata:
     """Fetch the 2 KB dataset metadata — the cheap freshness signal.
 
@@ -59,17 +66,19 @@ async def probe_metadata(
     awaits this while holding the store lock, and a failed probe leaves the memo
     stale, so every subsequent query re-probes. Worst-case blocking per query
     while the host is unreachable is `timeout * (max_retries + 1)` plus backoff
-    — 10.5 s at the 5 s default and one retry, and it queues. The live smoke
-    test overrides this (3 attempts, wider backoff): CI can afford the wait and
-    no query is behind it.
+    — 10.5 s at the 5 s default and one retry, and it queues. This worst case is
+    enforced as the total deadline (#172). The live smoke test allows 3 attempts
+    and a wider backoff, because no query waits behind it.
 
     Args:
         base_url: e.g. 'https://info.nhi.gov.tw'.
-        timeout: per-request timeout in seconds.
+        timeout: per-read timeout in seconds, not a total limit.
         rate_limit_interval: seconds to sleep after the (final) request. 0 for tests.
         max_retries: retry attempts on transport failure (default 1, i.e. up to
             2 HTTP calls). See the blocking note above before raising it.
         retry_backoff: base sleep seconds between retries; doubles each attempt.
+        deadline: total seconds for all attempts. None derives it from the
+            worst case above: `timeout * (max_retries + 1)` plus backoff.
 
     Returns:
         NhiMetadata with both upstream timestamps and the declared row count.
@@ -79,9 +88,15 @@ async def probe_metadata(
     """
     url = f"{base_url.rstrip('/')}{NHI_METADATA_PATH}"
     _logger.info("nhi.probe.start", extra={"url": url})
+    worst_case = _probe_worst_case(timeout, max_retries, retry_backoff)
+    deadline = worst_case if deadline is None else deadline
     attempt = 0
+    budget = asyncio.timeout(deadline)
     try:
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+        async with (
+            budget,
+            httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client,
+        ):
             while True:
                 try:
                     response = await client.get(url)
@@ -117,6 +132,16 @@ async def probe_metadata(
                 else:
                     body = response.text
                     break
+    except TimeoutError as exc:
+        if not budget.expired():
+            raise  # not ours: only our own deadline is converted here
+        raise DatasetFetchError(
+            RCode.DATASET_FETCH_FAILED,
+            f"NHI metadata probe did not finish within the {deadline:.3g} s deadline "
+            f"(attempt {attempt + 1}). The host is slow or not answering. This is not "
+            "schema drift. Check the host by hand.",
+            detail={"url": url, "attempts": attempt + 1, "deadline": deadline},
+        ) from exc
     finally:
         if rate_limit_interval > 0:
             await asyncio.sleep(rate_limit_interval)

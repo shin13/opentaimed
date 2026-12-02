@@ -27,10 +27,9 @@ jobs:
   tfda:
     name: TFDA live smoke
     runs-on: ubuntu-latest
-    # A healthy run is ~2 min. When mcp.fda.gov.tw is unreachable (common in the
-    # ~02:00 Asia/Taipei maintenance window) each insert fetch burns its full
-    # 120s x 3-retry budget, so an untimed run has hung ~43 min before failing.
-    # Cap it: fail fast on a sustained upstream outage instead of idling a runner.
+    # A healthy run is ~2 min. Each fetch now has a total deadline (#172), but a
+    # full outage can still add up to more than 10 min. Cap it so a sustained
+    # outage fails fast instead of idling a runner.
     # The real cap is `timeout` on the test step below. A job timeout ends as
     # "cancelled", which the alert job ignores, so a hung night would file no
     # issue. This job cap is only a backstop.

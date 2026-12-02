@@ -88,7 +88,7 @@ async def _prewarm_stores(settings: Settings) -> None:
         if isinstance(result, Exception):
             _logger.warning(
                 "prewarm.store.failed",
-                extra={"store": name, "error": type(result).__name__},
+                extra={"store": name, "error": f"{type(result).__name__}: {result}"},
             )
         else:
             _logger.info("prewarm.store.ok", extra={"store": name})

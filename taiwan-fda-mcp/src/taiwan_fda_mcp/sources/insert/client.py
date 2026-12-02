@@ -19,6 +19,9 @@ _PATH = "/Serv/Query.asmx/GetDrugDoc"
 _HTTP_5XX_MIN = 500
 _HTTP_6XX_MIN = 600
 
+# Separate connect timeout. Reads use the caller's `timeout`.
+_CONNECT_TIMEOUT_SECONDS = 10.0
+
 # mcp.fda.gov.tw blocks the default python-httpx UA with 403. Use a generic browser UA.
 _USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -38,6 +41,7 @@ async def fetch_drug_insert_bytes(
     max_retries: int = 2,
     retry_backoff: float = 0.5,
     throttle: InsertEgressThrottle | None = None,
+    deadline: float | None = None,
 ) -> bytes:
     """Fetch the raw GetDrugDoc XML bytes from mcp.fda.gov.tw (no parsing).
 
@@ -48,22 +52,26 @@ async def fetch_drug_insert_bytes(
     exponential backoff: `retry_backoff * 2**attempt` seconds. 4xx responses
     and parse errors are NOT retried — they are deterministic per (params, body).
 
+    `timeout` limits each read, not the whole call. `deadline` limits the whole
+    call, retries included (#172).
+
     Args:
         base_url: e.g. 'https://mcp.fda.gov.tw'
         license_code: 8-digit code from license_str_to_code.
         s_code: 健保代碼 (rarely used in MVP).
         startdate / enddate: 'YYYY/MM/DD' bounds (inclusive, ≤ 10 days apart).
         rate_limit_interval: seconds to sleep AFTER the (final) request.
-        timeout: per-request timeout.
+        timeout: per-read timeout, not a total limit.
         max_retries: number of retry attempts on transient failure (default 2,
             i.e. up to 3 total HTTP calls).
         retry_backoff: base sleep seconds between retries; doubles each attempt.
         throttle: process-wide egress gate; defaults to the shared singleton.
             Each HTTP attempt awaits `throttle.acquire()` before sending.
+        deadline: total seconds for the whole call. None means no total limit.
 
     Raises:
-        InsertFetchError: HTTP failure (after retries exhausted) or missing
-            required params.
+        InsertFetchError: HTTP failure (after retries exhausted), the deadline
+            passed, or missing required params.
     """
     if not any([license_code, s_code, startdate, enddate]):
         raise InsertFetchError(
@@ -85,15 +93,22 @@ async def fetch_drug_insert_bytes(
 
     body: bytes | None = None
     last_exc: Exception | None = None
+    attempts = 0
+    budget = asyncio.timeout(deadline)
     try:
-        async with httpx.AsyncClient(
-            timeout=timeout, headers={"User-Agent": _USER_AGENT}
-        ) as client:
+        async with (
+            budget,
+            httpx.AsyncClient(
+                timeout=httpx.Timeout(timeout, connect=min(timeout, _CONNECT_TIMEOUT_SECONDS)),
+                headers={"User-Agent": _USER_AGENT},
+            ) as client,
+        ):
             for attempt in range(max_retries + 1):
                 # Shared inter-request rate floor (process-wide), gating every
                 # attempt incl. retries. Distinct from the per-call tail-sleep
                 # on rate_limit_interval in the `finally` below.
                 await throttle.acquire()
+                attempts = attempt + 1
                 try:
                     response = await client.get(url, params=params)
                 except httpx.RequestError as exc:
@@ -147,6 +162,20 @@ async def fetch_drug_insert_bytes(
                     ) from exc
                 body = response.content
                 break
+    except TimeoutError as exc:
+        if not budget.expired():
+            raise  # not ours: only our own deadline is converted here
+        _logger.warning(
+            "insert.fetch.deadline_exceeded",
+            extra={"params": params, "deadline": deadline, "attempts": attempts},
+        )
+        raise InsertFetchError(
+            RCode.INSERT_FETCH_FAILED,
+            f"GetDrugDoc did not finish within the {deadline} s deadline "
+            f"({attempts} of {max_retries + 1} attempts sent). TFDA is slow or not "
+            "answering. Try again later.",
+            detail={"params": params, "attempts": attempts, "deadline": deadline},
+        ) from exc
     finally:
         if rate_limit_interval > 0:
             await asyncio.sleep(rate_limit_interval)
@@ -175,6 +204,7 @@ async def fetch_drug_insert(
     max_retries: int = 2,
     retry_backoff: float = 0.5,
     throttle: InsertEgressThrottle | None = None,
+    deadline: float | None = None,
 ) -> list[DrugInsert]:
     """Fetch and parse inserts from GetDrugDoc.
 
@@ -197,5 +227,6 @@ async def fetch_drug_insert(
         max_retries=max_retries,
         retry_backoff=retry_backoff,
         throttle=throttle,
+        deadline=deadline,
     )
     return parse_get_drug_doc(body)

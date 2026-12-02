@@ -30,6 +30,12 @@ class Settings(BaseSettings):
     # (ADR-0010 Model B) should raise this to match their clinician volume.
     INSERT_THROTTLE_MIN_INTERVAL_SECONDS: float = 0.5
 
+    # Total time limits for one GetDrugDoc call, retries included (#172).
+    # Most inserts are under 1 MB, but one with scanned pages reached 32 MB.
+    INSERT_FETCH_DEADLINE_SECONDS: float = Field(default=120.0, gt=0)
+    # One day of check_insert_updates is 20-70 MB.
+    INSERT_UPDATES_REQUEST_DEADLINE_SECONDS: float = Field(default=300.0, gt=0)
+
     # --- Insert cache (ADR-0011): opt-in, OFF by default. In-memory only,
     # single-instance (ADR-0010). Caches the raw GetDrugDoc XML per license
     # code, re-parsed on hit, to cut repeat egress to mcp.fda.gov.tw for the
@@ -48,7 +54,7 @@ class Settings(BaseSettings):
     )
     DATASET37_TTL_HOURS: int = 24
 
-    # Blocking-refresh timeout (ADR-0012): the per-attempt ceiling for a
+    # Blocking-refresh timeout (ADR-0012): the total time limit for one
     # foreground/background Dataset 37 re-download. Normal download is <1s
     # (measured); 15s is a safety margin for slow / proxied links. On timeout
     # the call serves the last-good snapshot (is_stale=True). Must be > 0.

@@ -83,6 +83,19 @@ def test_dataset37_refresh_timeout_default_and_validation():
         Settings(DATASET37_REFRESH_TIMEOUT_SECONDS=0.0)  # type: ignore[call-arg]
 
 
+@pytest.mark.parametrize(
+    ("name", "default"),
+    [("INSERT_FETCH_DEADLINE_SECONDS", 120.0), ("INSERT_UPDATES_REQUEST_DEADLINE_SECONDS", 300.0)],
+)
+def test_insert_deadline_defaults_and_validation(name: str, default: float):
+    """Total insert-fetch deadlines (#172): fixed defaults, and each must be > 0."""
+    # Assert the field default directly so a local .env cannot affect the result.
+    assert Settings.model_fields[name].default == default
+    # A zero deadline would fail every fetch at once — fail at load instead.
+    with pytest.raises(ValidationError):
+        Settings(**{name: 0.0})  # type: ignore[arg-type]
+
+
 def test_transport_defaults_to_stdio():
     # Assert the field default directly so a local .env cannot affect the result.
     assert Settings.model_fields["MCP_TRANSPORT"].default == "stdio"
