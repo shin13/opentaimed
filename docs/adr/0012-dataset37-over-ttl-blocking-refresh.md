@@ -111,13 +111,20 @@ express this; a separate `refresh_failed` flag would be redundant and is
   *Amended 2026-11-30 (#172):* until then the 15 s was only the httpx timeout,
   which limits each read, so a slow download had no bound at all. It is now
   also a total `asyncio.timeout` around the download. The bound is per refresh
-  attempt, not per call. Callers that queue on the lock behind a failing
-  refresh each make their own attempt, so the Nth queued caller can wait about
-  N x 15 s. That queueing is tracked in #179.
-- The true-first-run blocking timeout tightens from `fetch_dataset37`'s 60 s
-  default to 15 s. Accepted (normal first run is <1 s); operators on a slow /
-  proxied link (e.g. 院內 network behind a WAF) can raise
-  `DATASET37_REFRESH_TIMEOUT_SECONDS`.
+  attempt, not per call.
+  *Amended 2026-12-15 (#191, #179):* live weekday CI smoke runs after #189
+  consistently hit the 15 s total deadline on cold start (with no fallback) and
+  failed all 7 Dataset 37 tests. Cold start (`_ensure_loaded`, no disk cache)
+  and background retries (`_refresh_into_memo`) now use a separate
+  `DATASET37_FETCH_DEADLINE_SECONDS` (default 180 s), while foreground stale
+  refreshes keep the 15 s `DATASET37_REFRESH_TIMEOUT_SECONDS` cap. Background
+  downloads run outside the lock (mirroring `NhiItemStore`), and a failed
+  foreground refresh enters a `DATASET37_REFRESH_COOLDOWN_SECONDS` (default
+  60 s) cooldown so queued callers serve stale immediately instead of waiting
+  N x 15 s.
+- The true-first-run blocking timeout now uses `DATASET37_FETCH_DEADLINE_SECONDS`
+  (default 180 s) rather than 15 s, because cold start has no stale snapshot to
+  fall back to. Operators on a slow / proxied link can tune either setting.
 - Still a full re-download per refresh (no conditional GET) — unchanged from 0009.
 
 **Neutral**

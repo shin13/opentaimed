@@ -50,6 +50,15 @@ def test_load_returns_none_for_missing_cache(tmp_path: Path) -> None:
     assert load_from_cache(tmp_path / "does-not-exist") is None
 
 
+@pytest.mark.parametrize("bad_content", ["{truncated", "{}", "[{}]"])
+def test_load_heals_corrupt_cache(tmp_path: Path, bad_content: str) -> None:
+    """Corrupt or truncated JSON is deleted and treated as a cache miss (#179)."""
+    cache_file = tmp_path / "dataset37.json"
+    cache_file.write_text(bad_content, encoding="utf-8")
+    assert load_from_cache(tmp_path) is None
+    assert not cache_file.exists()
+
+
 def test_cache_freshness(tmp_path: Path, fixtures_dir: Path) -> None:
     raw = json.loads((fixtures_dir / "dataset37_sample.json").read_text(encoding="utf-8"))
     rows = parse_rows(raw)

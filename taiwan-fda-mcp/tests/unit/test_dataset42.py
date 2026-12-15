@@ -70,6 +70,15 @@ def test_load_from_cache_missing_returns_none(tmp_path: Path):
     assert load_from_cache(tmp_path) is None
 
 
+@pytest.mark.parametrize("bad_content", ["{truncated", "{}", "[{}]"])
+def test_load_from_cache_heals_corrupt_file(tmp_path: Path, bad_content: str):
+    """Corrupt or truncated JSON is deleted and treated as a cache miss (#179)."""
+    cache_file = tmp_path / "dataset42.json"
+    cache_file.write_text(bad_content, encoding="utf-8")
+    assert load_from_cache(tmp_path) is None
+    assert not cache_file.exists()
+
+
 @pytest.mark.asyncio
 @respx.mock
 async def test_fetch_dataset42_downloads_and_parses():

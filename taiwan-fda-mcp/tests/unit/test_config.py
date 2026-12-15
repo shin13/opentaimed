@@ -83,6 +83,18 @@ def test_dataset37_refresh_timeout_default_and_validation():
         Settings(DATASET37_REFRESH_TIMEOUT_SECONDS=0.0)  # type: ignore[call-arg]
 
 
+def test_dataset37_fetch_deadline_and_cooldown_defaults():
+    """Cold-start/background deadline (#191) and failure cooldown (#179) defaults."""
+    assert Settings.model_fields["DATASET37_FETCH_DEADLINE_SECONDS"].default == 180.0  # noqa: PLR2004
+    assert Settings.model_fields["DATASET37_REFRESH_COOLDOWN_SECONDS"].default == 60.0  # noqa: PLR2004
+    with pytest.raises(ValidationError):
+        Settings(DATASET37_FETCH_DEADLINE_SECONDS=0.0)  # type: ignore[call-arg]
+    # 0 disables cooldown; negative values are rejected at load.
+    assert Settings(DATASET37_REFRESH_COOLDOWN_SECONDS=0.0).DATASET37_REFRESH_COOLDOWN_SECONDS == 0.0  # type: ignore[call-arg]
+    with pytest.raises(ValidationError):
+        Settings(DATASET37_REFRESH_COOLDOWN_SECONDS=-1.0)  # type: ignore[call-arg]
+
+
 @pytest.mark.parametrize(
     ("name", "default"),
     [("INSERT_FETCH_DEADLINE_SECONDS", 120.0), ("INSERT_UPDATES_REQUEST_DEADLINE_SECONDS", 300.0)],

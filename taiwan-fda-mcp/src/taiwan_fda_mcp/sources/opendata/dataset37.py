@@ -2,13 +2,16 @@
 # brief: Parse Dataset 37 JSON rows and manage on-disk cache with TTL.
 
 import json
+import logging
+import os
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
 
-from taiwan_fda_mcp.exceptions import DatasetFetchError, RCode
 from taiwan_fda_mcp.models import DrugLicense
 
+_logger = logging.getLogger(__name__)
 _CACHE_FILE = "dataset37.json"
 
 _FIELD_MAP: dict[str, str] = {
@@ -44,29 +47,36 @@ def parse_rows(raw_rows: list[dict[str, Any]]) -> list[DrugLicense]:
 
 
 def write_to_cache(rows: list[DrugLicense], cache_dir: Path) -> None:
-    """Persist the parsed rows to a JSON cache file."""
+    """Persist the parsed rows atomically so interrupted writes never corrupt the cache."""
     cache_dir.mkdir(parents=True, exist_ok=True)
-    payload = [r.model_dump() for r in rows]
-    (cache_dir / _CACHE_FILE).write_text(
-        json.dumps(payload, ensure_ascii=False),
-        encoding="utf-8",
-    )
+    target = cache_dir / _CACHE_FILE
+    payload = json.dumps([r.model_dump() for r in rows], ensure_ascii=False)
+    fd, tmp_name = tempfile.mkstemp(dir=cache_dir, prefix=f".{_CACHE_FILE}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+        os.replace(tmp_path, target)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def load_from_cache(cache_dir: Path) -> list[DrugLicense] | None:
-    """Load cached rows or return None if cache is missing/corrupt."""
+    """Load cached rows, or return None if missing or corrupt (self-healing)."""
     path = cache_dir / _CACHE_FILE
     if not path.exists():
         return None
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError) as exc:
-        raise DatasetFetchError(
-            RCode.DATASET_PARSE_FAILED,
-            f"Corrupt dataset37 cache at {path}",
-            detail={"error": str(exc)},
-        ) from exc
-    return [DrugLicense(**row) for row in payload]
+        if not isinstance(payload, list):
+            raise TypeError(f"Expected JSON array, got {type(payload).__name__}")
+        return [DrugLicense(**row) for row in payload]
+    except (OSError, TypeError, ValueError) as exc:
+        # Catches JSONDecodeError and Pydantic ValidationError (subclasses of ValueError).
+        _logger.warning("dataset37.cache.corrupt", extra={"path": str(path), "error": str(exc)})
+        path.unlink(missing_ok=True)
+        return None
 
 
 def cache_is_fresh(cache_dir: Path, ttl_hours: int) -> bool:

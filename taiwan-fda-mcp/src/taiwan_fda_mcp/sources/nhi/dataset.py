@@ -5,7 +5,10 @@ import csv
 import hashlib
 import io
 import json
+import logging
+import os
 import re
+import tempfile
 from pathlib import Path
 from typing import Literal
 
@@ -155,6 +158,7 @@ def parse_rows(text: str) -> list[NhiDrugItem]:
     return result
 
 
+_logger = logging.getLogger(__name__)
 _CACHE_FILE = "nhi_items.json"
 _META_FILE = "nhi_meta.json"
 
@@ -207,35 +211,46 @@ def validate_payload(raw: bytes, content_length: int | None) -> str:
     return text
 
 
+def _atomic_write_text(target: Path, text: str) -> None:
+    """Write `text` via temp file + os.replace so crashes never leave truncated JSON."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp_path, target)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def write_to_cache(rows: list[NhiDrugItem], cache_dir: Path) -> None:
-    """Persist parsed rows to the JSON cache file."""
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    (cache_dir / _CACHE_FILE).write_text(
-        json.dumps([r.model_dump() for r in rows], ensure_ascii=False),
-        encoding="utf-8",
-    )
+    """Persist parsed rows atomically to the JSON cache file."""
+    payload = json.dumps([r.model_dump() for r in rows], ensure_ascii=False)
+    _atomic_write_text(cache_dir / _CACHE_FILE, payload)
 
 
 def load_from_cache(cache_dir: Path) -> list[NhiDrugItem] | None:
-    """Load cached rows, or None if the cache file is missing."""
+    """Load cached rows, or None if missing or corrupt (self-healing)."""
     path = cache_dir / _CACHE_FILE
     if not path.exists():
         return None
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError) as exc:
-        raise DatasetFetchError(
-            RCode.DATASET_PARSE_FAILED,
-            f"Corrupt NHI item cache at {path}",
-            detail={"error": str(exc)},
-        ) from exc
-    return [NhiDrugItem(**row) for row in payload]
+        if not isinstance(payload, list):
+            raise TypeError(f"Expected JSON array, got {type(payload).__name__}")
+        return [NhiDrugItem(**row) for row in payload]
+    except (OSError, TypeError, ValueError) as exc:
+        # Catches JSONDecodeError and Pydantic ValidationError (subclasses of ValueError).
+        _logger.warning("nhi.cache.corrupt", extra={"path": str(path), "error": str(exc)})
+        path.unlink(missing_ok=True)
+        return None
 
 
 def write_meta(meta: NhiCacheMeta, cache_dir: Path) -> None:
-    """Persist the version sidecar next to the item cache."""
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    (cache_dir / _META_FILE).write_text(meta.model_dump_json(), encoding="utf-8")
+    """Persist the version sidecar atomically next to the item cache."""
+    _atomic_write_text(cache_dir / _META_FILE, meta.model_dump_json())
 
 
 def read_meta(cache_dir: Path) -> NhiCacheMeta | None:

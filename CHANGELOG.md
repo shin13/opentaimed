@@ -31,6 +31,21 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   from today, instead of a 3-day window that reached 115 MB (#168).
 
 ### Fixed
+- Dataset 37 cold-start (no disk cache) and background retry downloads now use
+  a separate 180 s deadline (`DATASET37_FETCH_DEADLINE_SECONDS`) instead of the
+  15 s foreground stale-refresh timeout (`DATASET37_REFRESH_TIMEOUT_SECONDS`),
+  fixing repeated first-run timeouts on slow or cross-region links (#191).
+  Background retries now download outside the refresh lock, and a failed
+  foreground refresh enters a 60 s cooldown
+  (`DATASET37_REFRESH_COOLDOWN_SECONDS`) so concurrent stale callers serve
+  stale immediately instead of queueing (#179).
+- `search_drugs` and `search_by_ingredient` now return a structured `ErrorInfo`
+  instead of raising an unhandled `DatasetFetchError` on cold-start failure,
+  and `get_package_insert` no longer discards a live insert when optional
+  Dataset 37 enrichment fails (#179).
+- Dataset 37, Dataset 42, and NHI disk caches now write atomically (temp file +
+  rename) and self-heal by deleting corrupt JSON cache files instead of failing
+  every subsequent call (#179).
 - Package-insert, Dataset 37, and NHI-probe fetches now have a total time
   limit. httpx's timeout only limits each read, so a slow upstream could keep
   one request running for many minutes. A package-insert fetch now stops after

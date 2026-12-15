@@ -56,6 +56,7 @@ def _reset_tools_state():
     """Clear tools.py module-level Dataset 37 state between tests."""
     _tools_mod._LICENSES_CACHE = None
     _tools_mod._LICENSES_LOADED_AT = None
+    _tools_mod._LAST_REFRESH_FAILED_AT = None
     _tools_mod._REFRESH_TASK = None
     _tools_mod._REFRESH_LOCK = None
 
@@ -70,6 +71,7 @@ def seeded_settings(tmp_path: Path, fixtures_dir: Path) -> Settings:
         DATASET37_CACHE_DIR=cache_dir,
         DATASET37_TTL_HOURS=24,
         DATASET37_REFRESH_TIMEOUT_SECONDS=LARGE,
+        DATASET37_FETCH_DEADLINE_SECONDS=LARGE,
         FDA_RATE_LIMIT_INTERVAL_SECONDS=0.0,
         INSERT_THROTTLE_MIN_INTERVAL_SECONDS=0.0,
         INSERT_FETCH_DEADLINE_SECONDS=LARGE,
@@ -232,4 +234,43 @@ async def test_dataset37_blocking_refresh_honours_its_timeout(seeded_settings):
             _with(seeded_settings, "DATASET37_REFRESH_TIMEOUT_SECONDS")
         )
     assert refreshed is False
+    _assert_ended_at(start, SHORT)
+
+
+@pytest.mark.asyncio
+async def test_dataset37_cold_start_uses_fetch_deadline_not_refresh_timeout(
+    tmp_path: Path, seeded_settings
+):
+    """Cold start with no disk cache uses DATASET37_FETCH_DEADLINE_SECONDS (#191)."""
+    cold_settings = seeded_settings.model_copy(
+        update={
+            "DATASET37_CACHE_DIR": tmp_path / "empty-ds37",
+            "DATASET37_REFRESH_TIMEOUT_SECONDS": LARGE,
+            "DATASET37_FETCH_DEADLINE_SECONDS": SHORT,
+        }
+    )
+    async with respx.mock(base_url=FDA_OPENDATA, assert_all_called=False) as router:
+        router.get("/data/opendata/export/37/json").mock(side_effect=_hang)
+        start = time.monotonic()
+        with pytest.raises(DatasetFetchError) as exc:
+            await _tools_mod._load_or_refresh_licenses(cold_settings)
+    assert exc.value.code is RCode.DATASET_FETCH_FAILED
+    _assert_ended_at(start, SHORT)
+
+
+@pytest.mark.asyncio
+async def test_dataset37_background_retry_uses_fetch_deadline(seeded_settings):
+    """Background retries use DATASET37_FETCH_DEADLINE_SECONDS so throttled downloads can finish."""
+    _tools_mod._LICENSES_CACHE = []
+    _tools_mod._LICENSES_LOADED_AT = 0.0
+    bg_settings = seeded_settings.model_copy(
+        update={
+            "DATASET37_REFRESH_TIMEOUT_SECONDS": LARGE,
+            "DATASET37_FETCH_DEADLINE_SECONDS": SHORT,
+        }
+    )
+    async with respx.mock(base_url=FDA_OPENDATA, assert_all_called=False) as router:
+        router.get("/data/opendata/export/37/json").mock(side_effect=_hang)
+        start = time.monotonic()
+        await _tools_mod._refresh_into_memo(bg_settings, retries=1, backoff=0.0)
     _assert_ended_at(start, SHORT)
