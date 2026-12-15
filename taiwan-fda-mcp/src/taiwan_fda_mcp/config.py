@@ -54,11 +54,20 @@ class Settings(BaseSettings):
     )
     DATASET37_TTL_HOURS: int = 24
 
-    # Blocking-refresh timeout (ADR-0012): the total time limit for one
-    # foreground/background Dataset 37 re-download. Normal download is <1s
-    # (measured); 15s is a safety margin for slow / proxied links. On timeout
-    # the call serves the last-good snapshot (is_stale=True). Must be > 0.
+    # Blocking-refresh timeout (ADR-0012): total time limit for a foreground
+    # refresh when a stale snapshot is already on hand. On timeout the call
+    # serves the last-good snapshot (is_stale=True) and retries in the
+    # background. Must be > 0.
     DATASET37_REFRESH_TIMEOUT_SECONDS: float = Field(default=15.0, gt=0)
+    # Total time limit for a cold-start (no disk cache yet) or background retry
+    # download of Dataset 37 (~4.5 MB ZIP). Unlike a stale refresh, a cold start
+    # has nothing to fall back to and a background retry does not block callers,
+    # so both get a wider budget for slow or cross-region links (#191).
+    DATASET37_FETCH_DEADLINE_SECONDS: float = Field(default=180.0, gt=0)
+    # Cooldown after a failed foreground refresh. Subsequent stale callers serve
+    # the last-good snapshot immediately instead of queueing N x 15 s behind
+    # repeated failing attempts (#179). 0 disables the cooldown.
+    DATASET37_REFRESH_COOLDOWN_SECONDS: float = Field(default=60.0, ge=0)
 
     # --- Dataset 42 (藥品外觀 appearance index, ADR-0013). Non-blocking refresh:
     # a query past the TTL is served from the last snapshot while a background

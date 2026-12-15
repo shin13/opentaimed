@@ -52,6 +52,7 @@ def _reset_module_caches():
     """Clear tools.py module-level Dataset 37 refresh state between tests."""
     _tools_mod._LICENSES_CACHE = None
     _tools_mod._LICENSES_LOADED_AT = None
+    _tools_mod._LAST_REFRESH_FAILED_AT = None
     _tools_mod._REFRESH_TASK = None
     _tools_mod._REFRESH_LOCK = None
 
@@ -1400,6 +1401,108 @@ async def test_background_refresh_retries_until_success(seeded_settings, monkeyp
     assert attempts == 2  # noqa: PLR2004
     assert _tools_mod._LICENSES_CACHE == ["NEW"]
     assert _tools_mod._is_stale(seeded_settings) is False
+
+
+@pytest.mark.asyncio
+async def test_search_tools_return_error_info_on_first_run_dataset37_failure(tmp_path, monkeypatch):
+    """search_drugs and search_by_ingredient return structured ErrorInfo, never raise (#179)."""
+    settings = make_settings(cache_dir=tmp_path / "empty-ds37")
+
+    async def _boom(*_a, **_k):
+        raise DatasetFetchError(RCode.DATASET_FETCH_FAILED, "upstream unreachable")
+
+    monkeypatch.setattr(_tools_mod, "fetch_dataset37", _boom)
+
+    r_drugs = await search_drugs(query="脈優", settings=settings)
+    assert r_drugs.error is not None
+    assert r_drugs.error.code == "DATASET_FETCH_FAILED"
+    assert r_drugs.results == []
+
+    r_ing = await search_by_ingredient("amlodipine", settings=settings)
+    assert r_ing.error is not None
+    assert r_ing.error.code == "DATASET_FETCH_FAILED"
+    assert r_ing.groups == []
+
+
+@pytest.mark.asyncio
+async def test_get_package_insert_succeeds_even_when_dataset37_fails(
+    tmp_path, fixtures_dir, monkeypatch
+):
+    """A Dataset 37 failure must never discard an insert already fetched from TFDA (#179)."""
+    settings = Settings(  # type: ignore[call-arg]
+        DATASET37_CACHE_DIR=tmp_path / "empty-ds37",
+        FDA_RATE_LIMIT_INTERVAL_SECONDS=0.0,
+        INSERT_THROTTLE_MIN_INTERVAL_SECONDS=0.0,
+    )
+    xml_bytes = (fixtures_dir / "getdrugdoc_sample.xml").read_bytes()
+
+    async def _boom(*_a, **_k):
+        raise DatasetFetchError(RCode.DATASET_FETCH_FAILED, "dataset37 down")
+
+    monkeypatch.setattr(_tools_mod, "fetch_dataset37", _boom)
+
+    async with respx.mock(base_url="https://mcp.fda.gov.tw") as router:
+        router.get("/Serv/Query.asmx/GetDrugDoc").mock(
+            return_value=httpx.Response(200, content=xml_bytes)
+        )
+        resp = await get_package_insert("衛署藥輸字第021571號", settings=settings)
+
+    assert resp.error is None
+    assert resp.fields.get("indication") == "高血壓、心絞痛。"
+
+
+@pytest.mark.asyncio
+async def test_failed_refresh_enters_cooldown_and_stops_herd(seeded_settings, monkeypatch):
+    """Concurrent stale callers after a failing refresh must not queue N attempts (#179)."""
+    monkeypatch.setattr(_tools_mod, "_BACKGROUND_REFRESH_BACKOFF_SECONDS", 0.0)
+    monkeypatch.setattr(_tools_mod, "_BACKGROUND_REFRESH_RETRIES", 0)
+    _seed_stale_memo(["OLD"])
+    calls = 0
+
+    async def _slow_boom(*_a, **_k):
+        nonlocal calls
+        calls += 1
+        await asyncio.sleep(0.05)
+        raise DatasetFetchError(RCode.DATASET_FETCH_FAILED, "down")
+
+    monkeypatch.setattr(_tools_mod, "fetch_dataset37", _slow_boom)
+    results = await asyncio.gather(
+        *(_tools_mod._load_or_refresh_licenses(seeded_settings) for _ in range(5))
+    )
+    assert all(r == ["OLD"] for r in results)
+    assert calls == 1  # remaining 4 saw cooldown and served stale immediately
+    if _tools_mod._REFRESH_TASK is not None:
+        await _tools_mod._REFRESH_TASK
+
+
+@pytest.mark.asyncio
+async def test_background_refresh_does_not_hold_lock_during_download(seeded_settings, monkeypatch):
+    """A slow background Dataset 37 download must not block foreground stale callers."""
+    _seed_stale_memo(["OLD"])
+    _tools_mod._LAST_REFRESH_FAILED_AT = time.monotonic()  # foreground in cooldown
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def _slow_bg(*_a, **_k):
+        started.set()
+        await release.wait()
+        return ["NEW"]
+
+    monkeypatch.setattr(_tools_mod, "fetch_dataset37", _slow_bg)
+    monkeypatch.setattr(_tools_mod, "write_to_cache", lambda rows, cache_dir: None)
+
+    bg_task = asyncio.create_task(_tools_mod._refresh_into_memo(seeded_settings, retries=1, backoff=0.0))
+    await started.wait()
+
+    # While background download is in flight, acquiring the refresh lock must not block.
+    assert not _tools_mod._get_refresh_lock().locked()
+    out = await asyncio.wait_for(_tools_mod._load_or_refresh_licenses(seeded_settings), timeout=0.2)
+    assert out == ["OLD"]
+
+    release.set()
+    await bg_task
+    assert _tools_mod._LICENSES_CACHE == ["NEW"]
+    assert _tools_mod._LAST_REFRESH_FAILED_AT is None
 
 
 def test_get_drug_appearance_response_importable_and_flat():

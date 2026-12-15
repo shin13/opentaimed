@@ -92,14 +92,32 @@ async def test_panadol_designated_otc_routes_to_otc_format():
     assert resp.fields.get("otc_warnings", "").strip(), "otc_warnings empty"
 
 
+@pytest.mark.parametrize(
+    "license_no",
+    [NORVASC, HERCEPTIN_150, PANADOL_500],
+)
+async def test_every_insert_carries_attribution(license_no: str):
+    """P1.2 guard — every insert response must carry the non-official wrapper disavowal."""
+    from taiwan_fda_mcp.tools import get_package_insert
+
+    resp = await get_package_insert(license_no, response_format="concise")
+    assert resp.error is None
+    assert resp.attribution is not None
+    assert resp.attribution.wrapper.strip(), "attribution.wrapper empty"
+    assert resp.attribution.data_official is True
+
+
 async def test_check_insert_updates_returns_recent_activity():
     """The newest day with insert updates must be found and carry a per-date histogram.
 
-    Asks one day at a time, walking back from today in Taipei time (TFDA's dates).
-    A weekday is 20-70 MB, but an empty day costs about 0.5 s, so this downloads one
-    day's data, not a multi-day window. A 3-day window reached 115 MB and failed on
-    CI (#168). 14 days covers a 9-day Lunar New Year break plus today, which is
-    usually still empty when the 02:00 cron runs.
+    Runs AFTER the fast single-drug and attribution guards so a slow weekday
+    change-feed download never hides contract regressions in the rest of the
+    suite (#181). Asks one day at a time, walking back from today in Taipei
+    time (TFDA's dates). A weekday is 20-70 MB, but an empty day costs about
+    0.5 s, so this downloads one day's data, not a multi-day window. A 3-day
+    window reached 115 MB and failed on CI (#168). 14 days covers a 9-day
+    Lunar New Year break plus today, which is usually still empty when the
+    02:00 cron runs.
     """
     from taiwan_fda_mcp.tools import check_insert_updates, taipei_today
 
@@ -116,21 +134,6 @@ async def test_check_insert_updates_returns_recent_activity():
     pytest.fail(
         f"no insert updates in the {days_back} days up to {day + timedelta(days=days_back)}"
     )
-
-
-@pytest.mark.parametrize(
-    "license_no",
-    [NORVASC, HERCEPTIN_150, PANADOL_500],
-)
-async def test_every_insert_carries_attribution(license_no: str):
-    """P1.2 guard — every insert response must carry the non-official wrapper disavowal."""
-    from taiwan_fda_mcp.tools import get_package_insert
-
-    resp = await get_package_insert(license_no, response_format="concise")
-    assert resp.error is None
-    assert resp.attribution is not None
-    assert resp.attribution.wrapper.strip(), "attribution.wrapper empty"
-    assert resp.attribution.data_official is True
 
 
 @pytest.mark.nhi  # not run in CI: NHI resets most GitHub runners (#113). Run it from Taiwan.

@@ -71,6 +71,7 @@ _logger = logging.getLogger(__name__)
 # snapshot (is_stale=True) and retries in the background.
 _LICENSES_CACHE: list[DrugLicense] | None = None
 _LICENSES_LOADED_AT: float | None = None
+_LAST_REFRESH_FAILED_AT: float | None = None
 _REFRESH_TASK: "asyncio.Task[None] | None" = None
 
 # Lazily-created single-flight refresh lock. Created on first use (not at import)
@@ -284,28 +285,43 @@ def _is_stale(settings: Settings) -> bool:
     return (time.time() - _LICENSES_LOADED_AT) >= settings.DATASET37_TTL_HOURS * 3600
 
 
-async def _blocking_refresh(settings: Settings) -> bool:
-    """One refresh attempt, bounded by DATASET37_REFRESH_TIMEOUT_SECONDS.
+def _in_refresh_cooldown(settings: Settings) -> bool:
+    """True iff a foreground refresh failed recently and cooldown has not elapsed."""
+    if _LAST_REFRESH_FAILED_AT is None or settings.DATASET37_REFRESH_COOLDOWN_SECONDS <= 0:
+        return False
+    return (time.monotonic() - _LAST_REFRESH_FAILED_AT) < settings.DATASET37_REFRESH_COOLDOWN_SECONDS
+
+
+async def _blocking_refresh(
+    settings: Settings,
+    *,
+    deadline: float | None = None,
+) -> bool:
+    """One refresh attempt, bounded by `deadline` (defaults to DATASET37_REFRESH_TIMEOUT_SECONDS).
 
     Returns True and swaps the memo (+ disk cache) on success; returns False on
     timeout/HTTP/parse failure, leaving the memo and its timestamp untouched (so
-    `is_stale` stays true). Callers MUST hold the refresh lock — this function
-    does not acquire it, so foreground and background writes never race.
+    `is_stale` stays true) and recording the failure timestamp for cooldown.
+    Callers MUST hold the refresh lock — this function does not acquire it, so
+    foreground and background writes never race.
     """
-    global _LICENSES_CACHE, _LICENSES_LOADED_AT
+    global _LICENSES_CACHE, _LICENSES_LOADED_AT, _LAST_REFRESH_FAILED_AT
+    effective_deadline = settings.DATASET37_REFRESH_TIMEOUT_SECONDS if deadline is None else deadline
     try:
         rows = await fetch_dataset37(
             settings.FDA_OPENDATA_BASE_URL,
-            timeout=settings.DATASET37_REFRESH_TIMEOUT_SECONDS,
+            timeout=effective_deadline,
             rate_limit_interval=settings.FDA_RATE_LIMIT_INTERVAL_SECONDS,
-            deadline=settings.DATASET37_REFRESH_TIMEOUT_SECONDS,
+            deadline=effective_deadline,
         )
     except DatasetFetchError as exc:
         # Keep stale. The caller decides the fallback.
+        _LAST_REFRESH_FAILED_AT = time.monotonic()
         _logger.warning("dataset37.blocking_refresh.failed", extra={"error": exc.message})
         return False
     write_to_cache(rows, settings.DATASET37_CACHE_DIR)
     _LICENSES_CACHE, _LICENSES_LOADED_AT = rows, time.time()
+    _LAST_REFRESH_FAILED_AT = None
     _logger.info("dataset37.blocking_refresh.done", extra={"count": len(rows)})
     return True
 
@@ -313,20 +329,27 @@ async def _blocking_refresh(settings: Settings) -> bool:
 async def _load_or_refresh_licenses(settings: Settings) -> list[DrugLicense]:
     """Return Dataset 37 rows under an over-TTL BLOCKING refresh policy (ADR-0012).
 
-    Fast path: a fresh memo is served with no lock and no fetch. A stale memo (or
-    an unloaded one) is refreshed under a single-flight lock: one blocking attempt
-    bounded by DATASET37_REFRESH_TIMEOUT_SECONDS. Success serves fresh data;
-    timeout/failure serves the last-good snapshot (is_stale=True) and schedules a
-    background retry. True first run with no disk cache blocks once and raises on
-    failure (nothing to serve).
+    Fast path: a fresh memo is served with no lock and no fetch. A stale memo
+    within the failure cooldown is served immediately (with background retry
+    scheduled) so callers do not queue behind repeated failing attempts (#179).
+    Otherwise, a stale memo is refreshed under a single-flight lock: one
+    blocking attempt bounded by DATASET37_REFRESH_TIMEOUT_SECONDS. Success
+    serves fresh data; timeout/failure serves the last-good snapshot
+    (is_stale=True) and schedules a background retry. True first run with no
+    disk cache blocks once (with the wider DATASET37_FETCH_DEADLINE_SECONDS
+    budget) and raises on failure (nothing to serve).
     """
     # Fast path — fresh memo, no lock, no network.
     cached = _LICENSES_CACHE
     if cached is not None and not _is_stale(settings):
         return cached
+    if cached is not None and _in_refresh_cooldown(settings):
+        _trigger_background_refresh(settings)
+        return cached
 
     async with _get_refresh_lock():
-        # Re-check under the lock: a concurrent caller may have just refreshed.
+        # Re-check under the lock: a concurrent caller may have just refreshed
+        # or entered cooldown after failing.
         cached = _LICENSES_CACHE
         if cached is not None and not _is_stale(settings):
             return cached
@@ -335,14 +358,14 @@ async def _load_or_refresh_licenses(settings: Settings) -> list[DrugLicense]:
             loaded = _LICENSES_CACHE
             if loaded is not None and not _is_stale(settings):
                 return loaded  # disk was fresh, or first-run download succeeded
-        # Memo present but stale → one blocking refresh attempt.
-        if await _blocking_refresh(settings):
+        # Memo present but stale → skip if a preceding caller just failed, else try once.
+        if not _in_refresh_cooldown(settings) and await _blocking_refresh(settings):
             fresh = _LICENSES_CACHE
             assert fresh is not None  # a successful refresh sets the memo
             return fresh
         stale = _LICENSES_CACHE  # capture before releasing the lock
 
-    # Blocking refresh failed → serve stale + background retry (outside the lock).
+    # Blocking refresh failed (or in cooldown) → serve stale + background retry (outside the lock).
     _trigger_background_refresh(settings)
     assert stale is not None  # _ensure_loaded either populated the memo or raised
     return stale
@@ -352,9 +375,10 @@ async def _ensure_loaded(settings: Settings) -> None:
     """Populate the memo on first use: prefer the disk cache, else block-download once.
 
     A stale disk cache is loaded as-is (the caller then applies the freshness
-    policy). A truly first run with no disk cache blocks on one refresh and RAISES
-    on failure — distinct from the stale-memo path, which degrades to serving
-    stale. Caller MUST hold the refresh lock.
+    policy). A truly first run with no disk cache blocks on one refresh using
+    DATASET37_FETCH_DEADLINE_SECONDS and RAISES on failure — distinct from the
+    stale-memo path, which degrades to serving stale. Caller MUST hold the
+    refresh lock.
     """
     global _LICENSES_CACHE, _LICENSES_LOADED_AT
     disk = load_from_cache(settings.DATASET37_CACHE_DIR)
@@ -362,7 +386,7 @@ async def _ensure_loaded(settings: Settings) -> None:
         _LICENSES_CACHE = disk
         _LICENSES_LOADED_AT = cache_mtime(settings.DATASET37_CACHE_DIR)  # real on-disk age
         return
-    if not await _blocking_refresh(settings):
+    if not await _blocking_refresh(settings, deadline=settings.DATASET37_FETCH_DEADLINE_SECONDS):
         raise DatasetFetchError(RCode.DATASET_FETCH_FAILED, "Dataset 37 unavailable on first run")
 
 
@@ -372,24 +396,45 @@ async def _refresh_into_memo(
     retries: int | None = None,
     backoff: float | None = None,
 ) -> None:
-    """Background failure-fallback: retry a blocking refresh up to `retries` times.
+    """Background failure-fallback: retry downloading Dataset 37 up to `retries` times.
 
-    Each attempt runs under the single-flight lock so it never races a foreground
-    refresh; the backoff sleep happens OUTSIDE the lock so a waiting foreground
-    caller can take it between attempts. Bails early if a foreground caller has
-    already refreshed the memo. Keeps the stale memo if all attempts fail.
+    The network download runs OUTSIDE the refresh lock with the wider
+    DATASET37_FETCH_DEADLINE_SECONDS budget so a slow background download never
+    stalls foreground callers and can finish on throttled links (#191). Only
+    the final cache write and memo swap take the lock (mirroring NhiItemStore).
+    Bails early if a foreground caller has already refreshed the memo.
     """
+    global _LICENSES_CACHE, _LICENSES_LOADED_AT, _LAST_REFRESH_FAILED_AT
     retries = _BACKGROUND_REFRESH_RETRIES if retries is None else retries
     backoff = _BACKGROUND_REFRESH_BACKOFF_SECONDS if backoff is None else backoff
+    deadline = settings.DATASET37_FETCH_DEADLINE_SECONDS
     for attempt in range(1, retries + 1):
+        if not _is_stale(settings):
+            return  # a foreground call refreshed while we waited/backed off
+        try:
+            rows = await fetch_dataset37(
+                settings.FDA_OPENDATA_BASE_URL,
+                timeout=deadline,
+                rate_limit_interval=settings.FDA_RATE_LIMIT_INTERVAL_SECONDS,
+                deadline=deadline,
+            )
+        except DatasetFetchError as exc:
+            _logger.warning(
+                "dataset37.background_refresh.attempt_failed",
+                extra={"attempt": attempt, "error": exc.message},
+            )
+            if attempt < retries:
+                await asyncio.sleep(backoff * attempt)
+            continue
+
         async with _get_refresh_lock():
             if not _is_stale(settings):
-                return  # a foreground call refreshed while we waited/backed off
-            if await _blocking_refresh(settings):
-                return
-        _logger.warning("dataset37.background_refresh.attempt_failed", extra={"attempt": attempt})
-        if attempt < retries:
-            await asyncio.sleep(backoff * attempt)
+                return  # a foreground call refreshed while we downloaded
+            write_to_cache(rows, settings.DATASET37_CACHE_DIR)
+            _LICENSES_CACHE, _LICENSES_LOADED_AT = rows, time.time()
+            _LAST_REFRESH_FAILED_AT = None
+            _logger.info("dataset37.background_refresh.done", extra={"count": len(rows)})
+            return
     _logger.warning("dataset37.background_refresh.exhausted", extra={"retries": retries})
 
 
@@ -474,7 +519,17 @@ async def search_drugs(
             ),
         )
 
-    licenses = await _load_or_refresh_licenses(s)
+    try:
+        licenses = await _load_or_refresh_licenses(s)
+    except DatasetFetchError as exc:
+        return SearchDrugsResponse(
+            query=query,
+            total_matched=0,
+            returned=0,
+            truncated=False,
+            results=[],
+            error=ErrorInfo(code=exc.code.name, message=exc.message),
+        )
     retrieved_at, age_hours, is_stale = _dataset_freshness(s)
     total, groups = _search(
         licenses,
@@ -562,7 +617,19 @@ async def search_by_ingredient(
             ),
         )
 
-    licenses = await _load_or_refresh_licenses(s)
+    try:
+        licenses = await _load_or_refresh_licenses(s)
+    except DatasetFetchError as exc:
+        return SearchByIngredientResponse(
+            ingredient=ingredient,
+            total_matched=0,
+            mono_count=0,
+            combo_count=0,
+            group_count=0,
+            groups=[],
+            attribution=_ATTRIBUTION,
+            error=ErrorInfo(code=exc.code.name, message=exc.message),
+        )
     retrieved_at, age_hours, is_stale = _dataset_freshness(s)
 
     needle = ingredient.lower()
@@ -988,7 +1055,18 @@ async def check_insert_updates(
 
 
 async def _find_license_row(license_no: str, settings: Settings) -> DrugLicense | None:
-    licenses = await _load_or_refresh_licenses(settings)
+    """Best-effort Dataset 37 lookup to enrich an already-fetched package insert.
+
+    Never lets a Dataset 37 failure discard a live insert (#179).
+    """
+    try:
+        licenses = await _load_or_refresh_licenses(settings)
+    except DatasetFetchError as exc:
+        _logger.warning(
+            "dataset37.enrichment.failed",
+            extra={"license_no": license_no, "error": exc.message},
+        )
+        return None
     return next((r for r in licenses if r.license_no == license_no), None)
 
 

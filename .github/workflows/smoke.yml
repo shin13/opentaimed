@@ -55,6 +55,9 @@ jobs:
       - name: Live smoke tests (TFDA)
         env:
           SIMULATE_FAILURE: ${{ inputs.simulate_failure }}
+          # Reuse the three single-drug inserts between the content guards and
+          # attribution checks instead of hitting mcp.fda.gov.tw twice (#181).
+          INSERT_CACHE_ENABLED: "true"
         run: |
           if [ "$SIMULATE_FAILURE" = "true" ]; then
             echo "simulate_failure=true -> forcing failure to validate the alert path"
@@ -65,6 +68,7 @@ jobs:
           # Live logging keeps the `insert.fetch.*` lines (with timestamps) in the
           # job log, so a hang shows whether it was a slow download or a retry (#131).
           timeout --kill-after=30s 10m uv run pytest -m "smoke and not nhi" -v \
+            --durations=0 \
             -o log_cli=true -o log_cli_level=INFO \
             -o log_cli_format="%(asctime)s %(name)s %(message)s" || rc=$?
           if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then

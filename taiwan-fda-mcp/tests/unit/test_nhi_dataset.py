@@ -156,6 +156,15 @@ def test_load_from_cache_returns_none_when_absent(tmp_path):
     assert cache_mtime(tmp_path) is None
 
 
+@pytest.mark.parametrize("bad_content", ["{truncated", "{}", "[{}]"])
+def test_load_from_cache_heals_corrupt_file(tmp_path, bad_content):
+    """Corrupt or truncated JSON is deleted and treated as a cache miss (#179)."""
+    cache_file = tmp_path / "nhi_items.json"
+    cache_file.write_text(bad_content, encoding="utf-8")
+    assert load_from_cache(tmp_path) is None
+    assert not cache_file.exists()
+
+
 def test_meta_round_trip(tmp_path):
     meta = NhiCacheMeta(
         payload_sha256="a" * 64,
