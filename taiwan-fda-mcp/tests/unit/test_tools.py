@@ -55,6 +55,7 @@ def _reset_module_caches():
     _tools_mod._LAST_REFRESH_FAILED_AT = None
     _tools_mod._REFRESH_TASK = None
     _tools_mod._REFRESH_LOCK = None
+    _tools_mod._UPDATES_SEMAPHORE = None
 
 
 def make_settings(*, cache_dir: Path, ttl_hours: int = 24) -> Settings:
@@ -781,25 +782,77 @@ async def test_special_warning_from_top_level_warning_element(seeded_settings, f
 
 @pytest.mark.asyncio
 async def test_confirmed_absent_for_empty_characteristics(seeded_settings, fixtures_dir):
-    """An always-present field whose XML element is empty → "" in fields + confirmed_absent.
+    """An always-present field is confirmed_absent ONLY when its XML element exists and is empty.
 
-    Distinguishes 'TFDA structurally confirms no 特殊性狀' from 'tool failed'.
-    The fixture has no <CHARACT>, so characteristics is structurally absent.
+    Distinguishes 'TFDA structurally confirms empty' from a missing XML element (#176).
     """
     xml = (fixtures_dir / "getdrugdoc_sample.xml").read_bytes()
+    # The fixture omits <CHARACT> — missing element must NOT land in confirmed_absent.
     async with respx.mock(base_url="https://mcp.fda.gov.tw") as router:
         router.get("/Serv/Query.asmx/GetDrugDoc").mock(
             return_value=httpx.Response(200, content=xml)
         )
-        result = (
+        missing_result = (
             await get_package_insert(
                 license_no="衛署藥輸字第021571號",
                 fields=["characteristics"],
                 settings=seeded_settings,
             )
         ).model_dump()
-    assert result["fields"]["characteristics"] == ""
-    assert "characteristics" in result["confirmed_absent"]
+    assert missing_result["fields"]["characteristics"] == ""
+    assert "characteristics" not in missing_result["confirmed_absent"]
+
+    # Explicit empty <CHARACT></CHARACT> IS confirmed_absent.
+    xml_with_empty_charact = xml.replace(b"<WARNING>", b"<CHARACT></CHARACT><WARNING>")
+    async with respx.mock(base_url="https://mcp.fda.gov.tw") as router:
+        router.get("/Serv/Query.asmx/GetDrugDoc").mock(
+            return_value=httpx.Response(200, content=xml_with_empty_charact)
+        )
+        present_empty = (
+            await get_package_insert(
+                license_no="衛署藥輸字第021571號",
+                fields=["characteristics"],
+                settings=seeded_settings,
+            )
+        ).model_dump()
+    assert present_empty["fields"]["characteristics"] == ""
+    assert "characteristics" in present_empty["confirmed_absent"]
+
+
+@pytest.mark.asyncio
+async def test_confirmed_absent_excludes_missing_or_image_only_warning(
+    seeded_settings, fixtures_dir
+):
+    """Missing or image-only <WARNING> must NEVER claim no boxed warning (#176)."""
+    xml = (fixtures_dir / "getdrugdoc_sample.xml").read_bytes()
+    warning_tag = b"<WARNING>&lt;p&gt;&lt;strong&gt;\xe8\xad\xa6\xe8\xaa\x9e\xef\xbc\x9a&lt;/strong&gt;\xe5\xbf\x83\xe8\xa1\xb0\xe7\xab\xad\xe6\x82\xa3\xe8\x80\x85\xe6\x85\x8e\xe7\x94\xa8\xe3\x80\x82&lt;/p&gt;</WARNING>"
+    assert warning_tag in xml
+
+    # Case 1: <WARNING> element omitted completely.
+    xml_no_warning = xml.replace(warning_tag, b"")
+    # Case 2: <WARNING> holds only an <img> (html_to_text returns "").
+    xml_img_warning = xml.replace(
+        warning_tag, b"<WARNING>&lt;img src=&quot;bbw.png&quot;/&gt;</WARNING>"
+    )
+    # Case 3: <WARNING> is present and truly empty.
+    xml_empty_warning = xml.replace(warning_tag, b"<WARNING></WARNING>")
+
+    for payload, expected_absent in [
+        (xml_no_warning, False),
+        (xml_img_warning, False),
+        (xml_empty_warning, True),
+    ]:
+        async with respx.mock(base_url="https://mcp.fda.gov.tw") as router:
+            router.get("/Serv/Query.asmx/GetDrugDoc").mock(
+                return_value=httpx.Response(200, content=payload)
+            )
+            resp = await get_package_insert(
+                license_no="衛署藥輸字第021571號",
+                fields=["special_warning"],
+                settings=seeded_settings,
+            )
+        assert resp.fields["special_warning"] == ""
+        assert ("special_warning" in resp.confirmed_absent) is expected_absent
 
 
 @pytest.mark.asyncio
@@ -1683,3 +1736,60 @@ async def test_list_nhi_drug_items_respects_limit(nhi_settings):
     assert len(r.items) == 1
     assert r.total == 2  # noqa: PLR2004
     assert r.truncated is True
+
+
+@pytest.mark.asyncio
+async def test_nhi_lookups_normalize_and_reject_malformed_inputs(nhi_settings):
+    """Format differences normalize or return error+null, NEVER false as a clinical fact (#174)."""
+    # Lower-case NHI code normalizes to upper-case and hits.
+    r_lower = await get_nhi_drug_item("ac49322100", settings=nhi_settings)
+    assert r_lower.error is None
+    assert r_lower.item_on_file is True
+
+    # Malformed NHI codes return INVALID_NHI_CODE with item_on_file=None (not False).
+    for bad_code in ("", "049322", "AC4932", "衛署藥製字第049322號"):
+        r_bad = await get_nhi_drug_item(bad_code, settings=nhi_settings)
+        assert r_bad.error is not None
+        assert r_bad.error.code == "INVALID_NHI_CODE"
+        assert r_bad.item_on_file is None
+
+    # Unpadded Chinese license string normalizes via zero-padding and finds items.
+    r_unpadded = await list_nhi_drug_items("衛署藥製字第49322號", settings=nhi_settings)
+    assert r_unpadded.error is None
+    assert r_unpadded.nhi_listed is True
+    assert r_unpadded.total == 2  # noqa: PLR2004
+
+    # Malformed license strings return INVALID_LICENSE with null flags (not False).
+    for bad_lic in ("", "049322", "AC49322100"):
+        r_bad_lic = await list_nhi_drug_items(bad_lic, settings=nhi_settings)
+        assert r_bad_lic.error is not None
+        assert r_bad_lic.error.code == "INVALID_LICENSE"
+        assert r_bad_lic.nhi_listed is None
+        assert r_bad_lic.any_reimbursed is None
+
+
+@pytest.mark.asyncio
+async def test_check_insert_updates_all_days_failed_sets_top_level_error(seeded_settings):
+    """When every day fails, error MUST be set so total=0 is never read as no updates (#175)."""
+    async with respx.mock(base_url="https://mcp.fda.gov.tw") as router:
+        router.get("/Serv/Query.asmx/GetDrugDoc").mock(return_value=httpx.Response(404))
+        resp = await check_insert_updates(
+            since_date="2025-10-28", today="2025-10-29", settings=seeded_settings
+        )
+    assert resp.error is not None
+    assert resp.error.code == "INSERT_FETCH_FAILED"
+    assert resp.days_checked == 0
+    assert resp.days_failed == 2  # noqa: PLR2004
+    assert len(resp.batch_errors) == 2  # noqa: PLR2004
+
+
+@pytest.mark.asyncio
+async def test_search_and_nhi_clamp_negative_limits(seeded_settings, nhi_settings):
+    """Negative limits must never slice from the end; clamp to at least 1."""
+    r_search = await search_drugs(query="錠", limit=-1, settings=seeded_settings)
+    assert r_search.error is None
+    assert r_search.returned == 1
+
+    r_nhi = await list_nhi_drug_items("衛署藥製字第049322號", limit=-1, settings=nhi_settings)
+    assert r_nhi.error is None
+    assert len(r_nhi.items) == 1

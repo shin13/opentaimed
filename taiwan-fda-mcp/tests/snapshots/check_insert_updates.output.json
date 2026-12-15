@@ -37,6 +37,16 @@
       "description": "Histogram of {YYYY-MM-DD: count} over ALL updates, sorted newest-first.",
       "type": "object"
     },
+    "days_checked": {
+      "default": 0,
+      "description": "Number of days successfully queried from TFDA.",
+      "type": "integer"
+    },
+    "days_failed": {
+      "default": 0,
+      "description": "Number of days whose TFDA request failed (each listed in `batch_errors`).",
+      "type": "integer"
+    },
     "error": {
       "anyOf": [
         {
@@ -62,7 +72,7 @@
         }
       ],
       "default": null,
-      "description": "Top-level error if the whole call failed."
+      "description": "Top-level error when the call could not check any day (invalid date, range too wide, or every day in the range failed). Never read total=0 as 'no updates' when error is set."
     },
     "returned": {
       "default": 0,
@@ -87,7 +97,7 @@
     },
     "total": {
       "default": 0,
-      "description": "Number of unique inserts updated in the window (the FULL count, pre-truncation).",
+      "description": "Number of unique inserts updated across the days that succeeded (`days_checked`), pre-truncation.",
       "type": "integer"
     },
     "truncated": {

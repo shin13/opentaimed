@@ -22,11 +22,74 @@ _HTTP_6XX_MIN = 600
 # Separate connect timeout. Reads use the caller's `timeout`.
 _CONNECT_TIMEOUT_SECONDS = 10.0
 
+# Hard ceiling on one GetDrugDoc response body to bound memory use.
+# A heavy weekday change-feed response is 20-70 MB; 150 MiB gives >2x headroom.
+_DEFAULT_MAX_RESPONSE_BYTES = 150 * 1024 * 1024
+
 # mcp.fda.gov.tw blocks the default python-httpx UA with 403. Use a generic browser UA.
 _USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
 )
+
+
+async def _read_bounded_body(
+    response: httpx.Response,
+    *,
+    max_bytes: int | None,
+    params: dict[str, str],
+) -> bytes:
+    """Read a streamed response body while enforcing an optional byte cap."""
+    if max_bytes is None:
+        return await response.aread()
+
+    header_len = response.headers.get("content-length")
+    if header_len is not None:
+        try:
+            declared = int(header_len)
+        except ValueError:
+            declared = -1
+        if declared > max_bytes:
+            raise InsertFetchError(
+                RCode.INSERT_FETCH_FAILED,
+                f"GetDrugDoc response exceeds {max_bytes} byte limit ({declared} bytes declared)",
+                detail={"params": params, "declared_bytes": declared, "max_bytes": max_bytes},
+            )
+
+    buf = bytearray()
+    async for chunk in response.aiter_bytes():
+        buf.extend(chunk)
+        if len(buf) > max_bytes:
+            raise InsertFetchError(
+                RCode.INSERT_FETCH_FAILED,
+                f"GetDrugDoc response exceeded {max_bytes} byte limit while streaming",
+                detail={"params": params, "received_bytes": len(buf), "max_bytes": max_bytes},
+            )
+    return bytes(buf)
+
+
+async def _fetch_once(
+    client: httpx.AsyncClient,
+    url: str,
+    params: dict[str, str],
+    *,
+    attempt: int,
+    max_retries: int,
+    max_bytes: int | None,
+) -> tuple[bytes | None, int | None]:
+    """Send one GetDrugDoc GET. Returns (body, None) on 2xx or (None, status) on retryable 5xx."""
+    try:
+        async with client.stream("GET", url, params=params) as response:
+            if _HTTP_5XX_MIN <= response.status_code < _HTTP_6XX_MIN and attempt < max_retries:
+                return None, response.status_code
+            response.raise_for_status()
+            return await _read_bounded_body(response, max_bytes=max_bytes, params=params), None
+    except httpx.HTTPStatusError as exc:
+        raise InsertFetchError(
+            RCode.INSERT_FETCH_FAILED,
+            f"GetDrugDoc HTTP {exc.response.status_code} after {attempt + 1} attempts",
+            detail={"params": params, "attempts": attempt + 1},
+        ) from exc
 
 
 async def fetch_drug_insert_bytes(
@@ -42,6 +105,7 @@ async def fetch_drug_insert_bytes(
     retry_backoff: float = 0.5,
     throttle: InsertEgressThrottle | None = None,
     deadline: float | None = None,
+    max_bytes: int | None = _DEFAULT_MAX_RESPONSE_BYTES,
 ) -> bytes:
     """Fetch the raw GetDrugDoc XML bytes from mcp.fda.gov.tw (no parsing).
 
@@ -68,10 +132,11 @@ async def fetch_drug_insert_bytes(
         throttle: process-wide egress gate; defaults to the shared singleton.
             Each HTTP attempt awaits `throttle.acquire()` before sending.
         deadline: total seconds for the whole call. None means no total limit.
+        max_bytes: maximum response size in bytes; None disables the cap.
 
     Raises:
         InsertFetchError: HTTP failure (after retries exhausted), the deadline
-            passed, or missing required params.
+            passed, response exceeded `max_bytes`, or missing required params.
     """
     if not any([license_code, s_code, startdate, enddate]):
         raise InsertFetchError(
@@ -104,63 +169,51 @@ async def fetch_drug_insert_bytes(
             ) as client,
         ):
             for attempt in range(max_retries + 1):
-                # Shared inter-request rate floor (process-wide), gating every
-                # attempt incl. retries. Distinct from the per-call tail-sleep
-                # on rate_limit_interval in the `finally` below.
                 await throttle.acquire()
                 attempts = attempt + 1
                 try:
-                    response = await client.get(url, params=params)
+                    body, retry_status = await _fetch_once(
+                        client,
+                        url,
+                        params,
+                        attempt=attempt,
+                        max_retries=max_retries,
+                        max_bytes=max_bytes,
+                    )
                 except httpx.RequestError as exc:
-                    # Transport / timeout / connect failure — no response received.
                     last_exc = exc
-                    if attempt < max_retries:
-                        sleep_for = retry_backoff * (2**attempt)
-                        _logger.warning(
-                            "insert.fetch.retry",
-                            extra={
-                                "attempt": attempt + 1,
-                                "reason": "transport_error",
-                                "error": str(exc),
-                                "sleep_for": sleep_for,
-                            },
-                        )
-                        await asyncio.sleep(sleep_for)
-                        continue
-                    raise InsertFetchError(
-                        RCode.INSERT_FETCH_FAILED,
-                        f"GetDrugDoc transport failure after {attempt + 1} attempts: {exc}",
-                        detail={"params": params, "attempts": attempt + 1},
-                    ) from exc
-
-                if (
-                    _HTTP_5XX_MIN <= response.status_code < _HTTP_6XX_MIN
-                    and attempt < max_retries
-                ):
+                    if attempt >= max_retries:
+                        raise InsertFetchError(
+                            RCode.INSERT_FETCH_FAILED,
+                            f"GetDrugDoc transport failure after {attempt + 1} attempts: {exc}",
+                            detail={"params": params, "attempts": attempt + 1},
+                        ) from exc
                     sleep_for = retry_backoff * (2**attempt)
                     _logger.warning(
                         "insert.fetch.retry",
                         extra={
                             "attempt": attempt + 1,
-                            "reason": "http_5xx",
-                            "status_code": response.status_code,
+                            "reason": "transport_error",
+                            "error": str(exc),
                             "sleep_for": sleep_for,
                         },
                     )
                     await asyncio.sleep(sleep_for)
                     continue
 
-                # Terminal: either 2xx, 4xx, or 5xx with retries exhausted.
-                try:
-                    response.raise_for_status()
-                except httpx.HTTPStatusError as exc:
-                    raise InsertFetchError(
-                        RCode.INSERT_FETCH_FAILED,
-                        f"GetDrugDoc HTTP {response.status_code} after "
-                        f"{attempt + 1} attempts",
-                        detail={"params": params, "attempts": attempt + 1},
-                    ) from exc
-                body = response.content
+                if retry_status is not None:
+                    sleep_for = retry_backoff * (2**attempt)
+                    _logger.warning(
+                        "insert.fetch.retry",
+                        extra={
+                            "attempt": attempt + 1,
+                            "reason": "http_5xx",
+                            "status_code": retry_status,
+                            "sleep_for": sleep_for,
+                        },
+                    )
+                    await asyncio.sleep(sleep_for)
+                    continue
                 break
     except TimeoutError as exc:
         if not budget.expired():

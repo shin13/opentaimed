@@ -18,7 +18,7 @@
     },
     "limit": {
       "default": 200,
-      "description": "max entries in `updates` (default 200, newest-first). `total`/`by_date` still\nreflect every update; `truncated` is true when the list was capped. A wide date\nrange can match thousands of inserts — keep this bounded or narrow `since_date`.\nPass 0 or a negative value to disable the cap.",
+      "description": "max entries in `updates` (default 200, clamped to 1..2000, newest-first).\n`total`/`by_date` still reflect every update from succeeded days; `truncated` is\ntrue when the list was capped.",
       "type": "integer"
     },
     "since_date": {

@@ -472,11 +472,27 @@ class CheckInsertUpdatesResponse(BaseModel):
         default=None, description="Upper bound (defaults to today's Taiwan date)."
     )
     error: ErrorInfo | None = Field(
-        default=None, description="Top-level error if the whole call failed."
+        default=None,
+        description=(
+            "Top-level error when the call could not check any day (invalid date, "
+            "range too wide, or every day in the range failed). Never read total=0 "
+            "as 'no updates' when error is set."
+        ),
+    )
+    days_checked: int = Field(
+        default=0,
+        description="Number of days successfully queried from TFDA.",
+    )
+    days_failed: int = Field(
+        default=0,
+        description="Number of days whose TFDA request failed (each listed in `batch_errors`).",
     )
     total: int = Field(
         default=0,
-        description="Number of unique inserts updated in the window (the FULL count, pre-truncation).",
+        description=(
+            "Number of unique inserts updated across the days that succeeded "
+            "(`days_checked`), pre-truncation."
+        ),
     )
     returned: int = Field(
         default=0,
