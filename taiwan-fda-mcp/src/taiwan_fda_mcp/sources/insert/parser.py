@@ -63,6 +63,9 @@ def _parse_document(doc: ET.Element) -> DrugInsert:
         el = info.find(tag)
         return (el.text or "").strip() if el is not None and el.text is not None else ""
 
+    charact_el = doc.find("CHARACT")
+    warning_el = doc.find("WARNING")
+
     return DrugInsert(
         license_no=info_text("SNO"),
         name_zh=info_text("CNAME"),
@@ -70,8 +73,12 @@ def _parse_document(doc: ET.Element) -> DrugInsert:
         drug_type=info_text("DTYPE"),
         version=info_text("VERSION"),
         update_date=info_text("VDATE"),
-        characteristics_html=_decoded_text(doc.find("CHARACT")),
-        warning_html=_decoded_text(doc.find("WARNING")),
+        characteristics_html=_decoded_text(charact_el),
+        characteristics_present=charact_el is not None,
+        characteristics_has_children=charact_el is not None and len(charact_el) > 0,
+        warning_html=_decoded_text(warning_el),
+        warning_present=warning_el is not None,
+        warning_has_children=warning_el is not None and len(warning_el) > 0,
         sections=_parse_sections(doc.find("CONTENT")),
         main_factory=_parse_entities(
             doc.findall("MAINFACTORY"), name_tag="FACNAME", addr_tag="FACADD", no_tag="FACNO"

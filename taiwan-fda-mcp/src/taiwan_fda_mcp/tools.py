@@ -5,6 +5,7 @@ import asyncio
 import contextlib
 import difflib
 import logging
+import re
 import time
 from collections import Counter
 from datetime import UTC, date, datetime, timedelta, timezone
@@ -25,7 +26,7 @@ from taiwan_fda_mcp.sources.insert.cache import InsertCache, get_insert_cache
 from taiwan_fda_mcp.sources.insert.client import fetch_drug_insert, fetch_drug_insert_bytes
 from taiwan_fda_mcp.sources.insert.html_text import html_to_text
 from taiwan_fda_mcp.sources.insert.throttle import InsertEgressThrottle, get_insert_throttle
-from taiwan_fda_mcp.sources.license_code import license_str_to_code
+from taiwan_fda_mcp.sources.license_code import license_code_to_str, license_str_to_code
 from taiwan_fda_mcp.sources.nhi.client import NHI_DOWNLOAD_PATH
 from taiwan_fda_mcp.sources.nhi.store import get_nhi_store
 from taiwan_fda_mcp.sources.opendata.appearance_store import get_appearance_store
@@ -78,6 +79,13 @@ _REFRESH_TASK: "asyncio.Task[None] | None" = None
 # so it binds to the running loop, mirroring the insert-cache / throttle
 # singletons. Reset alongside the memo globals in tests.
 _REFRESH_LOCK: "asyncio.Lock | None" = None
+_UPDATES_SEMAPHORE: "asyncio.Semaphore | None" = None
+
+_MAX_RESULT_LIMIT = 100
+_MAX_UPDATES_LIMIT = 2000
+_MAX_CONCURRENT_UPDATE_SCANS = 2
+# Taiwan NHI drug codes are strictly 10 ASCII alphanumerics (e.g. AC49322100).
+_NHI_CODE_RE = re.compile(r"^[A-Z0-9]{10}$")
 
 # Background failure-retry policy (ADR-0012): after a foreground blocking refresh
 # fails, keep trying so the NEXT call is fresh. Backoff is monkeypatched to 0 in
@@ -93,6 +101,14 @@ def _get_refresh_lock() -> "asyncio.Lock":
     if _REFRESH_LOCK is None:
         _REFRESH_LOCK = asyncio.Lock()
     return _REFRESH_LOCK
+
+
+def _get_updates_semaphore() -> "asyncio.Semaphore":
+    """Cap concurrent multi-day check_insert_updates scans (created lazily per loop)."""
+    global _UPDATES_SEMAPHORE
+    if _UPDATES_SEMAPHORE is None:
+        _UPDATES_SEMAPHORE = asyncio.Semaphore(_MAX_CONCURRENT_UPDATE_SCANS)
+    return _UPDATES_SEMAPHORE
 
 
 # Independent project disclaimer — surfaced in every get_package_insert response
@@ -638,13 +654,14 @@ async def search_by_ingredient(
     groups: list[IngredientGroup] = []
     mono_count = 0
     combo_count = 0
+    bounded_limit = max(1, min(limit_per_group, _MAX_RESULT_LIMIT))
     for sig_group in group_by_ingredient(matched):
         count = len(sig_group.licenses)
         if sig_group.is_mono:
             mono_count += count
         else:
             combo_count += count
-        kept = sig_group.licenses[:limit_per_group]
+        kept = sig_group.licenses[:bounded_limit]
         groups.append(
             IngredientGroup(
                 components=list(sig_group.components),
@@ -848,7 +865,9 @@ async def get_package_insert(
                 field_sections[f] = section_no
 
     confirmed_absent = [
-        f for f in always_present if f in field_values and not field_values[f]
+        f
+        for f in always_present
+        if f in field_values and not field_values[f] and _is_confirmed_absent(f, insert)
     ]
 
     additional = _build_additional_sections(insert.sections, set(section_numbers.values()))
@@ -989,59 +1008,79 @@ async def check_insert_updates(
     # ~24 MB of section text and inline images (measured), which would pile up per day.
     seen: dict[str, UpdateEntry] = {}
     batch_errors: list[BatchError] = []
+    days_checked = 0
+    days_failed = 0
 
-    window_start = start
-    while window_start <= end:
-        window_end = min(window_start + timedelta(days=_INSERT_UPDATES_WINDOW_DAYS - 1), end)
-        try:
-            inserts = await fetch_drug_insert(
-                base_url=s.FDA_INSERT_BASE_URL,
-                startdate=window_start.strftime("%Y/%m/%d"),
-                enddate=window_end.strftime("%Y/%m/%d"),
-                rate_limit_interval=s.FDA_RATE_LIMIT_INTERVAL_SECONDS,
-                throttle=_armed_insert_throttle(s),
-                deadline=s.INSERT_UPDATES_REQUEST_DEADLINE_SECONDS,
-            )
-        except (InsertFetchError, InsertParseError) as exc:
-            _logger.warning(
-                "check_insert_updates.batch_failed",
-                extra={
-                    "window": (window_start.isoformat(), window_end.isoformat()),
-                    "error": exc.message,
-                },
-            )
-            batch_errors.append(
-                BatchError(
-                    window=[window_start.isoformat(), window_end.isoformat()],
-                    code=exc.code.name,
-                    message=exc.message,
+    async with _get_updates_semaphore():
+        window_start = start
+        while window_start <= end:
+            window_end = min(window_start + timedelta(days=_INSERT_UPDATES_WINDOW_DAYS - 1), end)
+            try:
+                inserts = await fetch_drug_insert(
+                    base_url=s.FDA_INSERT_BASE_URL,
+                    startdate=window_start.strftime("%Y/%m/%d"),
+                    enddate=window_end.strftime("%Y/%m/%d"),
+                    rate_limit_interval=s.FDA_RATE_LIMIT_INTERVAL_SECONDS,
+                    throttle=_armed_insert_throttle(s),
+                    deadline=s.INSERT_UPDATES_REQUEST_DEADLINE_SECONDS,
                 )
-            )
-            window_start = window_end + timedelta(days=1)
-            continue
-
-        for ins in inserts:
-            if filter_set is not None and ins.license_no not in filter_set:
+            except (InsertFetchError, InsertParseError) as exc:
+                days_failed += 1
+                _logger.warning(
+                    "check_insert_updates.batch_failed",
+                    extra={
+                        "window": (window_start.isoformat(), window_end.isoformat()),
+                        "error": exc.message,
+                    },
+                )
+                batch_errors.append(
+                    BatchError(
+                        window=[window_start.isoformat(), window_end.isoformat()],
+                        code=exc.code.name,
+                        message=exc.message,
+                    )
+                )
+                window_start = window_end + timedelta(days=1)
                 continue
-            seen[ins.license_no] = UpdateEntry(
-                license_no=ins.license_no,
-                name_zh=ins.name_zh,
-                last_update_date=ins.update_date,
-            )
-        del inserts  # free this day's parsed inserts before the next download
-        window_start = window_end + timedelta(days=1)
+
+            days_checked += 1
+            for ins in inserts:
+                if filter_set is not None and ins.license_no not in filter_set:
+                    continue
+                seen[ins.license_no] = UpdateEntry(
+                    license_no=ins.license_no,
+                    name_zh=ins.name_zh,
+                    last_update_date=ins.update_date,
+                )
+            del inserts  # free this day's parsed inserts before the next download
+            window_start = window_end + timedelta(days=1)
 
     updates = sorted(seen.values(), key=lambda u: u.last_update_date or "", reverse=True)
     by_date_counter = Counter(u.last_update_date for u in updates if u.last_update_date)
     by_date = dict(sorted(by_date_counter.items(), key=lambda kv: kv[0], reverse=True))
 
     total = len(updates)
-    returned_updates = updates[:limit] if limit > 0 else updates
+    bounded_limit = min(limit, _MAX_UPDATES_LIMIT) if limit > 0 else _MAX_UPDATES_LIMIT
+    returned_updates = updates[:bounded_limit]
+
+    top_error: ErrorInfo | None = None
+    if days_checked == 0 and days_failed > 0:
+        # Never return error=None with total=0 when every day failed (#175):
+        # an LLM would read that as "no inserts were updated".
+        top_error = ErrorInfo(
+            code=RCode.INSERT_FETCH_FAILED.name,
+            message=(
+                f"All {days_failed} day(s) in {start} to {end} failed to fetch from TFDA; "
+                "no updates could be checked. See batch_errors."
+            ),
+        )
 
     return CheckInsertUpdatesResponse(
         since_date=start.isoformat(),
         today=end.isoformat(),
-        error=None,
+        error=top_error,
+        days_checked=days_checked,
+        days_failed=days_failed,
         total=total,
         returned=len(returned_updates),
         truncated=total > len(returned_updates),
@@ -1052,6 +1091,28 @@ async def check_insert_updates(
 
 
 # --- internals ----------------------------------------------------------------
+
+
+def _is_confirmed_absent(field: str, insert: DrugInsert) -> bool:
+    """True iff the source XML element is present AND structurally empty (#176).
+
+    Guards against falsely claiming 'TFDA 確認此藥無加框警語' when the element
+    was omitted from the XML or carries non-text content (such as an inline
+    image whose plain-text extraction is empty).
+    """
+    if field == "special_warning":
+        return (
+            insert.warning_present
+            and not insert.warning_html.strip()
+            and not insert.warning_has_children
+        )
+    if field == "characteristics":
+        return (
+            insert.characteristics_present
+            and not insert.characteristics_html.strip()
+            and not insert.characteristics_has_children
+        )
+    return False
 
 
 async def _find_license_row(license_no: str, settings: Settings) -> DrugLicense | None:
@@ -1445,6 +1506,20 @@ async def get_nhi_drug_item(
     settings: Settings | None = None,
 ) -> GetNhiDrugItemResponse:
     """Return the NHI drug item for one 健保代碼 (forward lookup)."""
+    normalized = nhi_code.strip().upper()
+    if not _NHI_CODE_RE.match(normalized):
+        return GetNhiDrugItemResponse(
+            nhi_code=nhi_code,
+            error=ErrorInfo(
+                code=RCode.INVALID_NHI_CODE.name,
+                message=(
+                    f"Invalid NHI drug code {nhi_code!r}: expected 10 alphanumeric "
+                    "characters (e.g. 'AC49322100')."
+                ),
+            ),
+            attribution=_NHI_ATTRIBUTION,
+        )
+
     s = settings or get_settings()
     store = get_nhi_store()
     source_url = f"{s.NHI_BASE_URL.rstrip('/')}{NHI_DOWNLOAD_PATH}"
@@ -1458,7 +1533,7 @@ async def get_nhi_drug_item(
         )
 
     retrieved_at, age_hours, is_stale = store.freshness(s)
-    item = by_code.get(nhi_code.strip())
+    item = by_code.get(normalized)
     return GetNhiDrugItemResponse(
         nhi_code=nhi_code,
         item_on_file=item is not None,
@@ -1478,6 +1553,17 @@ async def list_nhi_drug_items(
     settings: Settings | None = None,
 ) -> ListNhiDrugItemsResponse:
     """Return every NHI item registered under one 許可證字號 (reverse lookup)."""
+    try:
+        # Round-trip to canonical zero-padded form so unpadded inputs like
+        # '衛署藥製字第49322號' match instead of returning nhi_listed=False (#174).
+        canonical_license = license_code_to_str(license_str_to_code(license_no.strip()))
+    except (InvalidLicenseError, LicensePrefixUnsupportedError) as exc:
+        return ListNhiDrugItemsResponse(
+            license_no=license_no,
+            error=ErrorInfo(code=exc.code.name, message=exc.message),
+            attribution=_NHI_ATTRIBUTION,
+        )
+
     s = settings or get_settings()
     store = get_nhi_store()
     source_url = f"{s.NHI_BASE_URL.rstrip('/')}{NHI_DOWNLOAD_PATH}"
@@ -1491,8 +1577,9 @@ async def list_nhi_drug_items(
         )
 
     retrieved_at, age_hours, is_stale = store.freshness(s)
-    matches = by_licence.get(license_no.strip(), [])
-    capped = matches[:limit] if limit > 0 else matches
+    matches = by_licence.get(canonical_license, [])
+    bounded_limit = max(1, min(limit, _MAX_RESULT_LIMIT))
+    capped = matches[:bounded_limit]
     return ListNhiDrugItemsResponse(
         license_no=license_no,
         nhi_listed=bool(matches),

@@ -136,8 +136,10 @@ Designed when implemented.
   writes, no volume, no mtime nuance, O(1) eviction.
 - One shared (in-process) cache → all institution agents get consistent answers.
 - Off by default → individual `uvx` users keep ADR-0009 live-fetch behaviour untouched.
-- Cached content is official TFDA data (not vendor-uploaded), so the indirect-injection
-  surface (invariant #3) is not widened.
+- Caching stores the same vendor-uploaded TFDA insert bytes already returned by
+  live fetches, so it does not widen the external-content trust boundary
+  (`CLAUDE.md` invariant #3); insert text remains treated strictly as untrusted
+  third-party data whether cached or live.
 
 **Negative / accepted trade-offs**
 - Up-to-6 h staleness on cache-enabled deployments, incl. safety-critical warnings

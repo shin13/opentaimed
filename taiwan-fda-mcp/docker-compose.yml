@@ -5,11 +5,13 @@ services:
   mcp:
     build: .
     restart: unless-stopped
+    mem_limit: 1g
     env_file: .env            # operators tune throttle / TTL / volume here
     environment:
       MCP_TRANSPORT: http
       MCP_HTTP_HOST: 0.0.0.0  # bind inside container only; NOT published to host
       MCP_HTTP_PORT: "8765"
+      INSERT_CACHE_ENABLED: "${INSERT_CACHE_ENABLED:-true}"
       # Point every on-disk store at the mounted cache volume. Without this the
       # caches live in the ephemeral container FS, so each redeploy cold-blocks
       # the first NHI query on a fresh 92 MB / >120 s download (Dataset 37/42 too).

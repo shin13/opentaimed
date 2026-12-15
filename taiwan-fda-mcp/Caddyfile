@@ -4,5 +4,8 @@
 
 {$DOMAIN:opentaimed.local} {
 	tls /certs/cert.pem /certs/key.pem        # hospital internal-CA cert (decision B)
+	request_body {
+		max_size 1MB
+	}
 	reverse_proxy mcp:8765
 }

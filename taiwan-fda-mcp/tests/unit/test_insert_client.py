@@ -257,3 +257,19 @@ async def test_fetch_retries_on_transport_error(sample_xml):
         )
     assert route.call_count == 2  # noqa: PLR2004 — 1 retry after 1 transient failure
     assert len(inserts) == 1
+
+
+@pytest.mark.asyncio
+async def test_fetch_rejects_response_exceeding_max_bytes():
+    """Oversized responses fail fast before buffering unbounded memory."""
+    async with respx.mock(base_url="https://mcp.fda.gov.tw") as router:
+        router.get("/Serv/Query.asmx/GetDrugDoc").mock(
+            return_value=httpx.Response(200, content=b"x" * 2048)
+        )
+        with pytest.raises(InsertFetchError, match="byte limit"):
+            await fetch_drug_insert_bytes(
+                base_url="https://mcp.fda.gov.tw",
+                license_code="02021571",
+                rate_limit_interval=0.0,
+                max_bytes=1024,
+            )

@@ -11,6 +11,7 @@ class RCode(IntEnum):
     INVALID_LICENSE = 1001
     LICENSE_PREFIX_UNSUPPORTED = 1002
     SEARCH_NO_CRITERIA = 1003
+    INVALID_NHI_CODE = 1004
     # The four dataset failure modes are kept distinct because each implies a
     # DIFFERENT fix: unreachable → upstream availability, confirm by hand;
     # HTTP status → the endpoint moved, fix the URL/ID; empty → the ID returned

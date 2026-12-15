@@ -5,6 +5,8 @@ from dataclasses import dataclass
 
 from taiwan_fda_mcp.models import DrugLicense
 
+MAX_SEARCH_LIMIT = 100
+
 # License-prefix authority for tie-breaking when many licenses share an ingredient.
 # Lower rank = higher authority (more likely the canonical brand reference).
 _PREFIX_AUTHORITY: dict[str, int] = {
@@ -139,4 +141,5 @@ def search_drugs(
         )
     ]
     matches.sort(key=lambda g: (_authority_rank(g.license.license_no), g.license.name_zh))
-    return len(matches), matches[:limit]
+    bounded_limit = max(1, min(limit, MAX_SEARCH_LIMIT))
+    return len(matches), matches[:bounded_limit]
