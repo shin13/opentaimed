@@ -27,6 +27,10 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - `check_insert_updates` now returns the error `INVALID_DATE` when
   `since_date` is after today. Before, it returned no updates and no error,
   which read as "nothing changed".
+- CI: the daily smoke workflow now splits fast contract checks (`tfda`, with
+  `DATASET37_FETCH_DEADLINE_SECONDS=240` and working cross-test insert cache
+  reuse) from the heavy `check_insert_updates` job (`insert_updates`), each
+  with its own 10-minute budget (#181).
 - CI: the daily smoke test now checks one day of insert updates, walking back
   from today, instead of a 3-day window that reached 115 MB (#168).
 

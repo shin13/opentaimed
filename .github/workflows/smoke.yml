@@ -52,12 +52,15 @@ jobs:
       - name: Sync dependencies
         run: uv sync --frozen
 
-      - name: Live smoke tests (TFDA)
+      - name: Live smoke tests (TFDA contract)
         env:
           SIMULATE_FAILURE: ${{ inputs.simulate_failure }}
           # Reuse the three single-drug inserts between the content guards and
           # attribution checks instead of hitting mcp.fda.gov.tw twice (#181).
           INSERT_CACHE_ENABLED: "true"
+          # Daytime cross-region Dataset 37 downloads from AWS us-west-2 were
+          # observed at ~25 KB/s (177 s for 4.5 MB), so give CI cold start 240 s.
+          DATASET37_FETCH_DEADLINE_SECONDS: "240"
         run: |
           if [ "$SIMULATE_FAILURE" = "true" ]; then
             echo "simulate_failure=true -> forcing failure to validate the alert path"
@@ -67,7 +70,8 @@ jobs:
           rc=0
           # Live logging keeps the `insert.fetch.*` lines (with timestamps) in the
           # job log, so a hang shows whether it was a slow download or a retry (#131).
-          timeout --kill-after=30s 10m uv run pytest -m "smoke and not nhi" -v \
+          timeout --kill-after=30s 10m uv run pytest -m "smoke and not nhi" \
+            -k "not test_check_insert_updates_returns_recent_activity" -v \
             --durations=0 \
             -o log_cli=true -o log_cli_level=INFO \
             -o log_cli_format="%(asctime)s %(name)s %(message)s" || rc=$?
@@ -76,9 +80,47 @@ jobs:
           fi
           exit "$rc"
 
+  insert_updates:
+    name: TFDA insert updates smoke
+    runs-on: ubuntu-latest
+    # Separate job with its own 10-minute budget so a slow weekday change-feed
+    # (20-70 MB) neither hides fast contract regressions nor loses budget to
+    # Dataset 37 cold start (#181).
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: taiwan-fda-mcp
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: taiwan-fda-mcp/uv.lock
+
+      - name: Set up Python 3.13
+        run: uv python install 3.13
+
+      - name: Sync dependencies
+        run: uv sync --frozen
+
+      - name: Live smoke test (TFDA insert updates)
+        run: |
+          rc=0
+          timeout --kill-after=30s 10m uv run pytest -m "smoke and not nhi" \
+            -k "test_check_insert_updates_returns_recent_activity" -v \
+            --durations=0 \
+            -o log_cli=true -o log_cli_level=INFO \
+            -o log_cli_format="%(asctime)s %(name)s %(message)s" || rc=$?
+          if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+            echo "::error::Insert-updates smoke test timed out after 10 minutes."
+          fi
+          exit "$rc"
+
   alert:
     name: file failure issue
-    needs: tfda
+    needs: [tfda, insert_updates]
     if: failure()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -94,20 +136,21 @@ jobs:
           LABEL: smoke-failure
           DESC: "Daily TFDA live smoke test failed"
           TITLE: "Daily TFDA smoke test failing"
+          JOB_SUMMARY: "Jobs: tfda=${{ needs.tfda.result }}, insert_updates=${{ needs.insert_updates.result }}"
           BODY: "The daily TFDA live smoke test (`pytest -m \"smoke and not nhi\"`) failed. It covers `mcp.fda.gov.tw` and `data.fda.gov.tw`.\n\nA transient outage is common in the ~02:00 Asia/Taipei window, so re-run the workflow. If it passes, it was a blip. If it fails again quickly on an assertion, it is contract drift (a renamed field, a dropped section, a moved license), so investigate before trusting insert citations."
         run: |
           set -euo pipefail
           gh label create "$LABEL" -R "$REPO" --color B60205 --description "$DESC" --force
           existing=$(gh issue list -R "$REPO" --label "$LABEL" --state open --json number -q '.[0].number // empty')
           if [ -n "$existing" ]; then
-            gh issue comment "$existing" -R "$REPO" --body "Failed again on $(date -u +%Y-%m-%d). Run: $RUN_URL"
+            gh issue comment "$existing" -R "$REPO" --body "Failed again on $(date -u +%Y-%m-%d) ($JOB_SUMMARY). Run: $RUN_URL"
           else
-            gh issue create -R "$REPO" --label "$LABEL" --title "$TITLE" --body "$BODY"$'\n\n'"Run: $RUN_URL"
+            gh issue create -R "$REPO" --label "$LABEL" --title "$TITLE" --body "$BODY"$'\n\n'"$JOB_SUMMARY"$'\n'"Run: $RUN_URL"
           fi
 
   resolve:
     name: close resolved issue
-    needs: tfda
+    needs: [tfda, insert_updates]
     if: success()
     runs-on: ubuntu-latest
     timeout-minutes: 5
