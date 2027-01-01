@@ -5,7 +5,7 @@
 # unversioned `python3.13-bookworm-slim` tag is frozen at uv 0.9.30 (Debian 12,
 # 2023 ca-certificates) and uv no longer publishes bookworm images. Dependabot
 # (docker ecosystem) moves this pin; see DEPLOYMENT.md "Rebuilding the image".
-FROM ghcr.io/astral-sh/uv:0.13.10-python3.13-trixie-slim@sha256:00e2b362982a5ce19eb3a51453ed76af92ccaaedccc0236fae83b27d994ae0f3
+FROM ghcr.io/astral-sh/uv:0.14.0-python3.13-trixie-slim@sha256:c6596cb2d83b5631eadfed47fc0e764ff04410627982464a773739d93a8a23a6
 
 # Non-root runtime user (security invariant #3).
 RUN useradd --create-home --uid 10001 appuser
